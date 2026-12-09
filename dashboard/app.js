@@ -16,6 +16,28 @@
   }
   function pct(n) { return n == null ? '—' : (n > 0 ? '+' : '') + n.toFixed(1) + '%'; }
   function age(n) { return n == null ? 'Unknown' : n >= 365 ? (n / 365).toFixed(1) + 'y' : n + 'd'; }
+  function fixed(n, digits) { return n == null || !isFinite(n) ? 'n/a' : n.toFixed(digits); }
+  function renderValidation() {
+    var v = D.age_validation, fit = D.age_fit;
+    var host = $('#validation-results'); host.replaceChildren();
+    var table = node('table', 'validation-table'), head = node('thead'), hr = node('tr');
+    ['LEAVE-ONE-OUT', 'MEDIAN ABS ERROR', 'SPEARMAN RANK'].forEach(function (x) { hr.appendChild(node('th', '', x)); });
+    head.appendChild(hr); table.appendChild(head);
+    var body = node('tbody');
+    [['No age term', v.median_abs_error_pct_no_age, v.spearman_no_age], ['Fitted age term', v.median_abs_error_pct_with_age, v.spearman_with_age]].forEach(function (row) {
+      var tr = node('tr'); tr.appendChild(node('td', '', row[0]));
+      tr.appendChild(node('td', '', row[1] == null ? 'n/a' : row[1].toFixed(1) + '%'));
+      tr.appendChild(node('td', '', fixed(row[2], 3))); body.appendChild(tr);
+    });
+    table.appendChild(body); host.appendChild(table);
+    var errorHelp = v.age_improved_median_error === null ? 'did not change the measured median error' : v.age_improved_median_error ? 'lowered the measured median error' : 'raised the measured median error';
+    var rankHelp = v.age_improved_rank_correlation === null ? 'did not change measured rank correlation' : v.age_improved_rank_correlation ? 'raised measured rank correlation' : 'lowered measured rank correlation';
+    $('#age-result').textContent = 'On ' + v.sample_size + ' leave-one-out token peers, the fitted age term ' + errorHelp + ' and ' + rankHelp + '. These are cross-sectional checks on this snapshot, not a future-market guarantee.';
+    $('#age-fit-summary').textContent = 'OLS log(mcap / TVL) slope β = ' + fit.beta.toFixed(4) + ', centered at ' + Math.round(fit.center_age_days).toLocaleString() + ' listed days; fit sample n = ' + fit.sample_size + ', R² = ' + fixed(fit.r_squared, 3) + '.';
+    $('#bootstrap-note').textContent = D.bootstrap.interval_percent + '% seeded-bootstrap rank band from ' + D.bootstrap.replicates + ' resamples · seed ' + D.bootstrap.seed + ' · deterministic from snapshot date.';
+    var gas = D.gas_estimates;
+    $('#gas-note').textContent = 'Planning gas per transaction: Ethereum $' + gas.ethereum_l1 + ' · EVM L2 $' + gas.evm_l2 + ' · Polygon $' + gas.polygon + ' · Solana $' + gas.solana + ' · BNB $' + gas.bnb_chain + ' · Avalanche $' + gas.avalanche + ' · Sui/Aptos $' + gas.sui_aptos + ' · Tron $' + gas.tron + ' · other $' + gas.other + '. Estimates are static, not live quotes.';
+  }
   function node(tag, cls, text) {
     var e = document.createElement(tag);
     if (cls) e.className = cls;
@@ -35,6 +57,7 @@
     set('#floor-m', Math.round(D.floor_usd / 1e6));
     set('#coverage-copy', D.watchlist_size + ' watchlist protocols covered · ' + D.early_size + ' additional candidates below the $' + Math.round(D.floor_usd / 1e6) + 'M floor.');
     set('#source-copy', D.source);
+    renderValidation();
     var categories = Array.from(new Set(D.rows.map(function (r) { return r.category || 'Uncategorized'; }))).sort();
     categories.forEach(function (name) { var opt = node('option', '', name); opt.value = name; $('#category').appendChild(opt); });
     $('#search').addEventListener('input', function (e) { state.query = e.target.value.trim().toLowerCase(); render(); });
@@ -104,7 +127,7 @@
       empty.appendChild(node('span', '', 'Try another search term or clear the category filter.')); return empty;
     }
     var table = node('table'), head = node('thead'), trh = node('tr');
-    trh.appendChild(node('th', '', 'RANK'));
+    trh.appendChild(node('th', '', live ? 'RANK' : 'RANK / BAND'));
     trh.appendChild(sortButton('PROTOCOL', 'name'));
     trh.appendChild(sortButton('TVL', 'tvl'));
     trh.appendChild(sortButton('7D TVL', 'growth'));
@@ -119,7 +142,10 @@
       tr.setAttribute('aria-label', 'Open details for ' + r.name);
       tr.addEventListener('click', function () { openDetails(r, live); });
       tr.addEventListener('keydown', function (e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openDetails(r, live); } });
-      tr.appendChild(node('td', 'cell-rank', live ? '—' : String(r.rank).padStart(2, '0')));
+      var rankCell = node('td', 'cell-rank');
+      rankCell.appendChild(node('span', 'rank-main', live ? '—' : String(r.rank).padStart(2, '0')));
+      if (!live) rankCell.appendChild(node('span', 'rank-band', String(r.rank_low) + '–' + String(r.rank_high)));
+      tr.appendChild(rankCell);
       var protocol = node('td', 'cell-protocol');
       protocol.appendChild(node('div', 'protocol-name', r.name));
       protocol.appendChild(node('div', 'protocol-sub', (r.category || 'Uncategorized') + ' · ' + ((r.chains || []).slice(0, 2).join(', ') || 'Chain not listed')));
@@ -156,14 +182,14 @@
       detail.appendChild(node('p', 'model-note', 'This protocol is shown for context and is not part of the pre-token value ranking.'));
     } else {
       var stats2 = node('div', 'detail-stats');
-      [['Implied value', money(r.implied_value_usd)], ['TVL', money(r.tvl_usd)], ['TVL change · 7d', pct(r.change_7d)], ['Peer multiple', r.peer_multiple.toFixed(2) + '×'], [r.peer_basis + ' peers used', r.peer_count], ['Confidence', r.confidence]].forEach(function (x) { var d = node('div'); d.appendChild(node('small', '', x[0])); d.appendChild(node('b', x[0] === 'Implied value' ? 'detail-value' : '', x[1])); stats2.appendChild(d); });
+      [['Implied value', money(r.implied_value_usd)], ['TVL', money(r.tvl_usd)], ['Days since listed', r.days_since_listed == null ? 'Unknown' : r.days_since_listed.toLocaleString()], ['TVL change · 7d', pct(r.change_7d)], ['Peer multiple', r.peer_multiple.toFixed(2) + '×'], ['Age multiplier', r.age_multiplier.toFixed(3) + '×'], [r.peer_basis + ' peers used', r.peer_count], ['80% bootstrap rank', r.rank_low + '–' + r.rank_high], ['Confidence', r.confidence]].forEach(function (x) { var d = node('div'); d.appendChild(node('small', '', x[0])); d.appendChild(node('b', x[0] === 'Implied value' ? 'detail-value' : '', x[1])); stats2.appendChild(d); });
       detail.appendChild(stats2);
       var range = node('div', 'range-block'); range.appendChild(node('b', '', money(r.implied_low_usd) + ' — ' + money(r.implied_high_usd)));
       range.appendChild(node('p', '', 'Peer 25th–75th percentile range. This is a rough market-cap proxy from current TVL, not a launch prediction or token price.')); detail.appendChild(range);
       detail.appendChild(node('h3', 'detail-section-title', 'FARMING RESEARCH PLAN · 6 STEPS'));
       var ol = node('ol', 'steps'); (r.farm_steps || []).forEach(function (text) { ol.appendChild(node('li', '', text)); }); detail.appendChild(ol);
       detail.appendChild(node('h3', 'detail-section-title', 'WHY THIS ESTIMATE'));
-      detail.appendChild(node('p', 'model-note', 'The category median market-cap / TVL ratio is blended with the whole-snapshot median. Sparse peer groups receive more weight from the global baseline. Seven-day TVL change shifts the estimate by only ' + Math.round(D.model.growth_weight * 100) + '% of the observed move. Listed age is shown as context and does not increase value.'));
+      detail.appendChild(node('p', 'model-note', 'The category median market-cap / TVL ratio is blended with the whole-snapshot median. A fitted age coefficient from tokenized peers adjusts days since listed; the panel below reports leave-one-out error and rank correlation with and without age. Seven-day TVL change has a capped ' + Math.round(D.model.growth_weight * 100) + '% weight.'));
     }
     if (!dialog.open) dialog.showModal();
   }
