@@ -31,7 +31,7 @@
       <section class="metrics" aria-label="Snapshot summary">
         <article class="metric"><span class="metric-label">RADAR UNIVERSE <span>01</span></span><strong id="count-board">—</strong><small>protocols ranked</small></article>
         <article class="metric"><span class="metric-label">WATCHLIST FLOOR <span>02</span></span><strong id="count-watchlist">—</strong><small>all included</small></article>
-        <article class="metric"><span class="metric-label">EARLY SIGNALS <span>03</span></span><strong id="count-early">—</strong><small>below floor, ranked by model</small></article>
+        <article class="metric"><span class="metric-label">OFF-WATCHLIST <span>03</span></span><strong id="count-early">—</strong><small>eligible candidates beyond the list</small></article>
         <article class="metric metric-last"><span class="metric-label">TOKEN PEERS <span>04</span></span><strong id="count-peers">—</strong><small>market caps with TVL recorded</small></article>
       </section>
 
@@ -40,20 +40,21 @@
         <div class="toolbar">
           <div class="search-wrap"><span aria-hidden="true">⌕</span><label class="visually-hidden" for="search">Search protocols</label><input id="search" type="search" placeholder="Search protocol, chain or category"></div>
           <label class="visually-hidden" for="category">Filter by category</label><select id="category"><option value="all">All categories</option></select>
-          <div class="segmented" role="group" aria-label="Protocol set"><button type="button" class="active" data-view="all" aria-pressed="true">All <span id="tab-all-count"></span></button><button type="button" data-view="watchlist" aria-pressed="false">Watchlist</button><button type="button" data-view="early" aria-pressed="false">Early</button><button type="button" data-view="live" aria-pressed="false">Live tokens</button></div>
+          <div class="segmented" role="group" aria-label="Protocol set"><button type="button" class="active" data-view="all" aria-pressed="true">All <span id="tab-all-count"></span></button><button type="button" data-view="watchlist" aria-pressed="false">Watchlist</button><button type="button" data-view="early" aria-pressed="false">Other candidates</button><button type="button" data-view="live" aria-pressed="false">Live tokens</button></div>
         </div>
         <div class="board-meta"><span id="result-count"></span><span>SELECT A ROW TO OPEN ITS RESEARCH CARD <b>↗</b></span></div>
         <div class="table-frame" id="table-frame"></div>
       </section>
 
       <section class="method-section" aria-labelledby="method-title">
-        <div class="method-lead"><div class="eyebrow"><span class="eyebrow-line"></span>HOW TO READ IT</div><h2 id="method-title">A market anchor.<br><em>Not a crystal ball.</em></h2><p>There is no token price in this dataset. The model borrows a valuation multiple from live-token peers and applies it to protocol TVL.</p></div>
-        <div class="method-steps"><article><span class="step-num">01</span><div><h3>Find comparable peers</h3><p>Use the median market-cap / TVL ratio from tokenized protocols in the same category.</p></div></article><article><span class="step-num">02</span><div><h3>Shrink sparse groups</h3><p>Small category samples blend toward the snapshot-wide median. The peer count sets confidence.</p></div></article><article><span class="step-num">03</span><div><h3>Keep momentum modest</h3><p>Seven-day TVL change moves the estimate by at most ±12%. Missing growth is neutral.</p></div></article><div class="formula-card"><span>ESTIMATE</span><code>TVL x peer multiple x fitted age x momentum</code><span>RANGE = PEER 25TH–75TH PERCENTILE</span></div></div>
+        <div class="method-lead"><div class="eyebrow"><span class="eyebrow-line"></span>HOW TO READ IT</div><h2 id="method-title">A market anchor.<br><em>Not a crystal ball.</em></h2><p>A robust size curve estimates conditional market cap from the snapshot's live-token peers. A separate category-and-age peer rate scales the board value; it describes recorded token prevalence, not future issuance.</p></div>
+        <div class="method-steps"><article><span class="step-num">01</span><div><h3>Fit the market's size curve</h3><p>Huber regression fits log market cap against log TVL; category residuals shrink toward the pooled curve.</p></div></article><article><span class="step-num">02</span><div><h3>Calibrate peer token prevalence</h3><p>A smoothed category × listed-age cell estimates how often similar protocols carry a token record.</p></div></article><article><span class="step-num">03</span><div><h3>Keep momentum modest</h3><p>The fitted age term and capped seven-day TVL change adjust conditional value. Every fitted effect is shown with held-out checks.</p></div></article><div class="formula-card"><span>BOARD VALUE</span><code>conditional cap x peer-record rate</code><span>RANGE = FITTED PEER RESIDUALS</span></div></div>
       </section>
 
       <section class="validation-section" aria-labelledby="validation-title">
-        <div class="validation-heading"><div><div class="eyebrow"><span class="eyebrow-line"></span>MODEL AUDIT</div><h2 id="validation-title">Does age add signal<span class="title-dot">?</span></h2></div><span class="section-index">02 <i>/</i> 03</span></div>
+        <div class="validation-heading"><div><div class="eyebrow"><span class="eyebrow-line"></span>MODEL AUDIT</div><h2 id="validation-title">Do fitted terms hold out<span class="title-dot">?</span></h2></div><span class="section-index">02 <i>/</i> 03</span></div>
         <div class="validation-grid"><div class="validation-copy"><p id="age-fit-summary"></p><p id="age-result"></p></div><div id="validation-results"></div></div>
+        <div class="odds-audit"><div class="eyebrow"><span class="eyebrow-line"></span>TOKEN-RECORD PEER CHECK</div><p id="odds-summary"></p></div>
         <div class="validation-foot"><span id="bootstrap-note"></span><span id="gas-note"></span></div>
       </section>
 

@@ -8,14 +8,14 @@ export interface Snapshot { as_of: string; source: string; floor_usd: number; pr
 export interface ModelConstants {
   peer_min_multiple: number; peer_max_multiple: number; category_min_peers: number; category_prior_peers: number;
   growth_floor: number; growth_cap: number; growth_weight: number; early_rows: number; live_rows: number;
-  bootstrap_replicates: number; bootstrap_interval: number;
+  bootstrap_replicates: number; bootstrap_interval: number; token_category_prior: number; token_cell_prior: number;
 }
 export const MODEL: ModelConstants = {
   peer_min_multiple: 0.02, peer_max_multiple: 2, category_min_peers: 5, category_prior_peers: 8,
   growth_floor: -50, growth_cap: 100, growth_weight: 0.12, early_rows: 160, live_rows: 24,
-  bootstrap_replicates: 250, bootstrap_interval: 0.8,
+  bootstrap_replicates: 250, bootstrap_interval: 0.8, token_category_prior: 12, token_cell_prior: 8,
 };
-export const MODEL_VERSION = 'peer-age-bootstrap-2';
+export const MODEL_VERSION = 'huber-peer-odds-bootstrap-3';
 const DAY_MS = 86_400_000;
 const VERSIONED = /\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/;
 const PRODUCT_WORD = /\b(wrapped|staked|staking)\b/i;
@@ -35,13 +35,22 @@ export interface AgeValidation {
   age_improved_median_error: boolean | null;
   age_improved_rank_correlation: boolean | null;
 }
+export interface OddsValidation {
+  sample_size: number; folds: number; tokenized_count: number; brier_global: number | null; brier_peer: number | null;
+  auc_global: number | null; auc_peer: number | null; peer_brier_improved: boolean | null;
+}
 export interface AgeFit { beta: number; center_log_age: number; center_age_days: number; sample_size: number; r_squared: number | null }
+export interface SizeFit {
+  intercept: number; slope: number; center_log_tvl: number; peer_count: number; r_squared: number | null;
+  residual_log_p25: number; residual_log_p75: number; category_adjustments: Record<string, number>;
+}
 export interface PeerModel {
   category: string; category_peers: number; category_median: number; category_p25: number; category_p75: number;
   global_peers: number; peers_used: number; peer_basis: 'category' | 'global'; global_median: number;
   global_p25: number; global_p75: number; blend_weight: number; selected_multiple: number;
   growth_pct: number; growth_multiplier: number; days_since_listed: number | null; age_multiplier: number;
-  age_beta: number; implied_value_usd: number; implied_low_usd: number; implied_high_usd: number;
+  age_beta: number; peer_token_rate: number; conditional_launch_value_usd: number;
+  implied_value_usd: number; implied_low_usd: number; implied_high_usd: number;
   confidence: 'High' | 'Medium' | 'Low'; bootstrap_rank_low: number; bootstrap_rank_high: number;
 }
 export interface BoardRow {
@@ -54,14 +63,17 @@ export interface RadarRow {
   rank: number; slug: string; name: string; category: string | null; chains: string[]; tvl_usd: number;
   change_7d: number | null; mcap_usd: number | null; listed_at: string | null; age_days: number | null;
   days_since_listed: number | null; implied_value_usd: number; implied_low_usd: number; implied_high_usd: number;
-  peer_multiple: number; peer_count: number; peer_basis: 'category' | 'global'; confidence: 'High' | 'Medium' | 'Low';
+  conditional_launch_value_usd: number; peer_token_rate: number; peer_multiple: number; peer_count: number;
+  peer_basis: 'category' | 'global'; confidence: 'High' | 'Medium' | 'Low';
   rank_low: number; rank_high: number; age_multiplier: number; is_watchlist: boolean; farm_steps: string[];
 }
 export interface LiveRow { slug: string; name: string; category: string | null; chains: string[]; tvl_usd: number; mcap_usd: number | null; change_7d: number | null }
 export interface RadarData {
   as_of: string; source: string; floor_usd: number; model: ModelConstants; model_version: string;
+  accounting: { snapshot_protocols: number; token_recorded: number; ranked_no_token: number; no_token_set_aside: number };
   watchlist_size: number; board_size: number; early_size: number; live_size: number; peer_count: number;
-  global_multiple: number; category_peer_counts: Record<string, number>; age_fit: AgeFit; age_validation: AgeValidation;
+  global_multiple: number; category_peer_counts: Record<string, number>; size_fit: SizeFit; age_fit: AgeFit;
+  age_validation: AgeValidation; odds_validation: OddsValidation;
   bootstrap: { replicates: number; seed: string; interval_percent: number }; rows: RadarRow[]; live: LiveRow[];
   gas_estimates: Record<string, number>;
 }
@@ -82,12 +94,48 @@ function percentile(sorted: number[], q: number): number {
 }
 interface Cohort { values: number[]; median: number; p25: number; p75: number }
 interface PeerRecord { p: SnapshotProtocol; ratio: number; days: number | null }
-interface PeerData { global: Cohort; categories: Map<string, Cohort>; records: PeerRecord[] }
+interface PeerData { global: Cohort; categories: Map<string, Cohort>; records: PeerRecord[]; sizeFit: SizeFit }
 function cohort(values: number[]): Cohort {
   const sorted = values.slice().sort((a, b) => a - b);
   return { values: sorted, median: median(sorted), p25: percentile(sorted, 0.25), p75: percentile(sorted, 0.75) };
 }
 function categoryOf(p: SnapshotProtocol): string { return p.category?.trim() || 'Uncategorized'; }
+function fitSizeCurve(records: PeerRecord[], priorPeers = MODEL.category_prior_peers): SizeFit {
+  const rows = records.filter((r) => r.p.tvl_usd > 0 && r.p.mcap_usd !== null && r.p.mcap_usd > 0);
+  if (!rows.length) return { intercept: 0, slope: 1, center_log_tvl: 0, peer_count: 0, r_squared: null, residual_log_p25: 0, residual_log_p75: 0, category_adjustments: {} };
+  const xs = rows.map((r) => Math.log(r.p.tvl_usd)), ys = rows.map((r) => Math.log(r.p.mcap_usd!));
+  const center = xs.reduce((a, b) => a + b, 0) / xs.length;
+  let slope = 1, intercept = median(ys.slice().sort((a, b) => a - b));
+  for (let iteration = 0; iteration < 12; iteration++) {
+    const residuals = ys.map((y, i) => y - (intercept + slope * (xs[i]! - center)));
+    const deviations = residuals.map(Math.abs).sort((a, b) => a - b);
+    const scale = Math.max(1e-6, 1.4826 * median(deviations));
+    const weights = residuals.map((r) => { const z = Math.abs(r) / (1.345 * scale); return z <= 1 ? 1 : 1 / z; });
+    const sw = weights.reduce((a, b) => a + b, 0);
+    const mx = xs.reduce((s, x, i) => s + weights[i]! * (x - center), 0) / sw;
+    const my = ys.reduce((s, y, i) => s + weights[i]! * y, 0) / sw;
+    let xx = 0, xy = 0;
+    for (let i = 0; i < rows.length; i++) { const dx = xs[i]! - center - mx; xx += weights[i]! * dx * dx; xy += weights[i]! * dx * (ys[i]! - my); }
+    slope = xx > 0 ? xy / xx : 1;
+    intercept = my - slope * mx;
+  }
+  const residuals = rows.map((r, i) => ys[i]! - (intercept + slope * (xs[i]! - center)));
+  const grouped = new Map<string, number[]>();
+  rows.forEach((r, i) => { const values = grouped.get(categoryOf(r.p)) ?? []; values.push(residuals[i]!); grouped.set(categoryOf(r.p), values); });
+  const category_adjustments = Object.fromEntries([...grouped].map(([category, values]) => {
+    const centerResidual = median(values.slice().sort((a, b) => a - b));
+    return [category, centerResidual * values.length / (values.length + priorPeers)];
+  }));
+  const mean = ys.reduce((a, b) => a + b, 0) / ys.length;
+  const sst = ys.reduce((s, y) => s + (y - mean) ** 2, 0);
+  const finalResiduals = rows.map((r, i) => ys[i]! - (intercept + slope * (xs[i]! - center) + (category_adjustments[categoryOf(r.p)] ?? 0)));
+  const sse = finalResiduals.reduce((s, residual) => s + residual * residual, 0);
+  finalResiduals.sort((a, b) => a - b);
+  return {
+    intercept, slope, center_log_tvl: center, peer_count: rows.length, r_squared: sst > 0 ? 1 - sse / sst : null,
+    residual_log_p25: percentile(finalResiduals, 0.25), residual_log_p75: percentile(finalResiduals, 0.75), category_adjustments,
+  };
+}
 function makePeerData(records: PeerRecord[]): PeerData {
   const grouped = new Map<string, number[]>();
   for (const r of records) {
@@ -97,6 +145,7 @@ function makePeerData(records: PeerRecord[]): PeerData {
   return {
     global: cohort(records.map((r) => r.ratio)),
     categories: new Map([...grouped].map(([k, v]) => [k, cohort(v)])), records,
+    sizeFit: fitSizeCurve(records),
   };
 }
 function peerRecords(snapshot: Snapshot): PeerRecord[] {
@@ -127,8 +176,10 @@ function fitAge(records: PeerRecord[]): AgeFit {
 function multipleFor(p: SnapshotProtocol, peers: PeerData, model: ModelConstants): { multiple: number; local: Cohort; weight: number; basis: 'category' | 'global' } {
   const local = peers.categories.get(categoryOf(p)) ?? cohort([]);
   const useLocal = local.values.length >= model.category_min_peers;
-  const weight = useLocal ? local.values.length / (local.values.length + model.category_prior_peers) : 0;
-  const raw = weight * local.median + (1 - weight) * peers.global.median;
+  const weight = local.values.length ? local.values.length / (local.values.length + model.category_prior_peers) : 0;
+  const adjustment = peers.sizeFit.category_adjustments[categoryOf(p)] ?? 0;
+  const predictedCap = Math.exp(peers.sizeFit.intercept + peers.sizeFit.slope * (Math.log(Math.max(1, p.tvl_usd)) - peers.sizeFit.center_log_tvl) + adjustment);
+  const raw = predictedCap / Math.max(1, p.tvl_usd);
   return { multiple: Math.max(model.peer_min_multiple, Math.min(model.peer_max_multiple, raw)), local, weight, basis: useLocal ? 'category' : 'global' };
 }
 function scoreValue(p: SnapshotProtocol, peers: PeerData, ageFit: AgeFit, model: ModelConstants, asOf: string, useAge = true): {
@@ -143,7 +194,7 @@ function scoreValue(p: SnapshotProtocol, peers: PeerData, ageFit: AgeFit, model:
   const ageMultiplier = useAge ? Math.exp(ageFit.beta * (x - ageFit.center_log_age)) : 1;
   return { implied: Math.max(1, round(p.tvl_usd * multiple * growthMultiplier * ageMultiplier)), multiple, growth, growthMultiplier, ageMultiplier, days };
 }
-function estimate(p: SnapshotProtocol, peers: PeerData, ageFit: AgeFit, model: ModelConstants, asOf: string): PeerModel {
+function estimate(p: SnapshotProtocol, peers: PeerData, ageFit: AgeFit, model: ModelConstants, asOf: string, tokenRate: number): PeerModel {
   const { multiple, local, weight, basis } = multipleFor(p, peers, model);
   const rawGrowth = p.change_7d ?? 0;
   const growth = Math.max(model.growth_floor, Math.min(model.growth_cap, rawGrowth));
@@ -151,12 +202,11 @@ function estimate(p: SnapshotProtocol, peers: PeerData, ageFit: AgeFit, model: M
   const days = ageDays(asOf, p.listed_at);
   const x = days === null ? ageFit.center_log_age : Math.log1p(days);
   const ageMultiplier = Math.exp(ageFit.beta * (x - ageFit.center_log_age));
-  const implied = Math.max(1, round(p.tvl_usd * multiple * growthMultiplier * ageMultiplier));
+  const conditional = Math.max(1, round(p.tvl_usd * multiple * growthMultiplier * ageMultiplier));
+  const implied = Math.max(1, round(conditional * tokenRate));
   const g = peers.global;
-  const lo = basis === 'category' ? local.p25 * weight + g.p25 * (1 - weight) : g.p25;
-  const hi = basis === 'category' ? local.p75 * weight + g.p75 * (1 - weight) : g.p75;
-  const low = Math.max(1, round(p.tvl_usd * Math.max(model.peer_min_multiple, Math.min(model.peer_max_multiple, lo)) * growthMultiplier * ageMultiplier));
-  const high = Math.max(implied, round(p.tvl_usd * Math.max(model.peer_min_multiple, Math.min(model.peer_max_multiple, hi)) * growthMultiplier * ageMultiplier));
+  const low = Math.max(1, round(conditional * Math.exp(peers.sizeFit.residual_log_p25) * tokenRate));
+  const high = Math.max(implied, round(conditional * Math.exp(peers.sizeFit.residual_log_p75) * tokenRate));
   const used = basis === 'category' ? local.values.length : g.values.length;
   return {
     category: categoryOf(p), category_peers: local.values.length, category_median: round4(local.median),
@@ -164,15 +214,73 @@ function estimate(p: SnapshotProtocol, peers: PeerData, ageFit: AgeFit, model: M
     peers_used: used, peer_basis: basis, global_median: round4(g.median), global_p25: round4(g.p25),
     global_p75: round4(g.p75), blend_weight: round4(weight), selected_multiple: round4(multiple),
     growth_pct: round4(growth), growth_multiplier: round4(growthMultiplier), days_since_listed: days,
-    age_multiplier: round4(ageMultiplier), age_beta: round4(ageFit.beta), implied_value_usd: implied,
+    age_multiplier: round4(ageMultiplier), age_beta: round4(ageFit.beta), peer_token_rate: round4(tokenRate),
+    conditional_launch_value_usd: conditional, implied_value_usd: implied,
     implied_low_usd: Math.min(implied, low), implied_high_usd: high,
     confidence: used >= 20 ? 'High' : used >= 8 ? 'Medium' : 'Low', bootstrap_rank_low: 0, bootstrap_rank_high: 0,
   };
 }
 function recordsNoToken(p: SnapshotProtocol): boolean { return p.gecko_id === null && p.symbol === null; }
+function tokenRecorded(p: SnapshotProtocol): boolean { return !recordsNoToken(p) || (p.mcap_usd !== null && p.mcap_usd > 0); }
 function isCandidate(p: SnapshotProtocol): boolean {
   return recordsNoToken(p) && !EXCLUDED_CATEGORIES.has(p.category ?? '') && !VERSIONED.test(p.name) &&
     !PRODUCT_WORD.test(p.name) && !EXCHANGE_PREFIX.test(p.name);
+}
+
+function ageCell(asOf: string, p: SnapshotProtocol): string {
+  const days = ageDays(asOf, p.listed_at);
+  if (days === null) return 'unknown';
+  if (days < 365) return '0-1y';
+  if (days < 1_095) return '1-3y';
+  if (days < 1_825) return '3-5y';
+  return '5y+';
+}
+function peerTokenRate(p: SnapshotProtocol, protocols: SnapshotProtocol[], asOf: string, model: ModelConstants): { rate: number; peers: number; basis: string } {
+  const peers = protocols.filter((x) => x.slug !== p.slug);
+  if (!peers.length) return { rate: 0.5, peers: 0, basis: 'global prior' };
+  const positives = peers.filter(tokenRecorded).length;
+  const global = (positives + 1) / (peers.length + 2);
+  const category = peers.filter((x) => categoryOf(x) === categoryOf(p));
+  const categoryPositive = category.filter(tokenRecorded).length;
+  const categoryRate = (categoryPositive + global * model.token_category_prior) / (category.length + model.token_category_prior);
+  if (ageCell(asOf, p) === 'unknown') return { rate: categoryRate, peers: category.length, basis: 'category' };
+  const cell = category.filter((x) => ageCell(asOf, x) === ageCell(asOf, p));
+  const cellPositive = cell.filter(tokenRecorded).length;
+  const rate = (cellPositive + categoryRate * model.token_cell_prior) / (cell.length + model.token_cell_prior);
+  return { rate, peers: cell.length, basis: cell.length >= 5 ? 'category × age' : 'shrunk category × age' };
+}
+function auc(actual: number[], predicted: number[]): number | null {
+  if (actual.length !== predicted.length || actual.length < 3 || actual.every((x) => x === actual[0])) return null;
+  const ranks = ranked(predicted);
+  const positiveCount = actual.reduce((s, x) => s + x, 0), negativeCount = actual.length - positiveCount;
+  const positiveRankSum = actual.reduce((s, x, i) => s + (x ? ranks[i]! : 0), 0);
+  return round4((positiveRankSum - positiveCount * (positiveCount + 1) / 2) / (positiveCount * negativeCount));
+}
+function tokenFold(slug: string, folds: number): number {
+  let hash = 2166136261;
+  for (let i = 0; i < slug.length; i++) hash = Math.imul(hash ^ slug.charCodeAt(i), 16777619) >>> 0;
+  return hash % folds;
+}
+function fitOddsValidation(protocols: SnapshotProtocol[], model: ModelConstants, asOf: string): OddsValidation {
+  const folds = 5, actual: number[] = [], basePred: number[] = [], peerPred: number[] = [];
+  const globalRate = (protocols.filter(tokenRecorded).length + 1) / (protocols.length + 2);
+  for (let fold = 0; fold < folds; fold++) {
+    const train = protocols.filter((p) => tokenFold(p.slug, folds) !== fold);
+    const test = protocols.filter((p) => tokenFold(p.slug, folds) === fold);
+    if (train.length < 2) continue;
+    for (const held of test) {
+      actual.push(tokenRecorded(held) ? 1 : 0);
+      basePred.push(globalRate);
+      peerPred.push(peerTokenRate(held, train, asOf, model).rate);
+    }
+  }
+  const brier = (pred: number[]) => pred.length ? round4(pred.reduce((s, p, i) => s + (p - actual[i]!) ** 2, 0) / pred.length) : null;
+  const baseBrier = brier(basePred), peerBrier = brier(peerPred);
+  return {
+    sample_size: actual.length, folds, tokenized_count: actual.reduce((s, x) => s + x, 0),
+    brier_global: baseBrier, brier_peer: peerBrier, auc_global: auc(actual, basePred), auc_peer: auc(actual, peerPred),
+    peer_brier_improved: baseBrier !== null && peerBrier !== null ? peerBrier < baseBrier : null,
+  };
 }
 
 function capitalFor(p: SnapshotProtocol): number {
@@ -298,14 +406,15 @@ function seeded(seedText: string): () => number {
   if (state === 0) state = 0x6d2b79f5;
   return () => { state ^= state << 13; state ^= state >>> 17; state ^= state << 5; return (state >>> 0) / 4_294_967_296; };
 }
-function rankBootstrap(protocols: SnapshotProtocol[], records: PeerRecord[], model: ModelConstants, asOf: string): { ranges: Map<string, [number, number]>; seed: string } {
+function rankBootstrap(protocols: SnapshotProtocol[], records: PeerRecord[], allProtocols: SnapshotProtocol[], model: ModelConstants, asOf: string): { ranges: Map<string, [number, number]>; seed: string } {
   const seed = `token-radar|${asOf}|rank-bootstrap-v1`;
   const random = seeded(seed), ranks = new Map(protocols.map((p) => [p.slug, [] as number[]]));
   if (!records.length) return { ranges: new Map(protocols.map((p) => [p.slug, [1, protocols.length]])), seed: '00000000' };
   for (let sample = 0; sample < model.bootstrap_replicates; sample++) {
     const boot = Array.from({ length: records.length }, () => records[Math.floor(random() * records.length)]!);
+    const bootAll = Array.from({ length: allProtocols.length }, () => allProtocols[Math.floor(random() * allProtocols.length)]!);
     const peers = makePeerData(boot), ageFit = fitAge(boot);
-    const order = protocols.map((p) => ({ p, value: scoreValue(p, peers, ageFit, model, asOf, true).implied }))
+    const order = protocols.map((p) => ({ p, value: scoreValue(p, peers, ageFit, model, asOf, true).implied * peerTokenRate(p, bootAll, asOf, model).rate }))
       .sort((a, b) => b.value - a.value || a.p.slug.localeCompare(b.p.slug));
     order.forEach((entry, i) => ranks.get(entry.p.slug)!.push(i + 1));
   }
@@ -325,15 +434,18 @@ function comparator(a: { value: number; p: SnapshotProtocol }, b: { value: numbe
 export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): { board: BoardRow[]; radar: RadarData } {
   const index = new Map(snapshot.protocols.map((p) => [p.slug, p]));
   const watchlist = new Set(snapshot.watchlist), records = peerRecords(snapshot), peers = makePeerData(records), ageFit = fitAge(records);
-  const estimateOne = (p: SnapshotProtocol) => ({ p, model: estimate(p, peers, ageFit, model, snapshot.as_of) });
+  const estimateOne = (p: SnapshotProtocol) => ({
+    p,
+    model: estimate(p, peers, ageFit, model, snapshot.as_of, peerTokenRate(p, snapshot.protocols, snapshot.as_of, model).rate),
+  });
   const included = new Map<string, ReturnType<typeof estimateOne>>();
   for (const slug of snapshot.watchlist) { const p = index.get(slug); if (p) included.set(slug, estimateOne(p)); }
-  const early = snapshot.protocols.filter((p) => !watchlist.has(p.slug) && p.tvl_usd < snapshot.floor_usd && isCandidate(p))
+  const early = snapshot.protocols.filter((p) => !watchlist.has(p.slug) && isCandidate(p))
     .map(estimateOne).sort((a, b) => comparator({ value: a.model.implied_value_usd, p: a.p }, { value: b.model.implied_value_usd, p: b.p }))
     .slice(0, model.early_rows);
   for (const item of early) included.set(item.p.slug, item);
   const ranked = [...included.values()].sort((a, b) => comparator({ value: a.model.implied_value_usd, p: a.p }, { value: b.model.implied_value_usd, p: b.p }));
-  const bootstrap = rankBootstrap(ranked.map((x) => x.p), records, model, snapshot.as_of);
+  const bootstrap = rankBootstrap(ranked.map((x) => x.p), records, snapshot.protocols, model, snapshot.as_of);
   const board: BoardRow[] = ranked.map(({ p, model: peer }, i) => {
     const days = ageDays(snapshot.as_of, p.listed_at), band = bootstrap.ranges.get(p.slug) ?? [i + 1, i + 1];
     peer.bootstrap_rank_low = band[0]; peer.bootstrap_rank_high = band[1];
@@ -348,11 +460,15 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     .sort((a, b) => (b.mcap_usd ?? 0) - (a.mcap_usd ?? 0) || b.tvl_usd - a.tvl_usd).slice(0, model.live_rows)
     .map((p) => ({ slug: p.slug, name: p.name, category: p.category, chains: p.chains, tvl_usd: p.tvl_usd, mcap_usd: p.mcap_usd, change_7d: p.change_7d }));
   const categoryPeerCounts = Object.fromEntries([...peers.categories.entries()].map(([k, v]) => [k, v.values.length]));
+  const tokenRecordedCount = snapshot.protocols.filter(tokenRecorded).length;
+  const noTokenSetAside = snapshot.protocols.filter((p) => recordsNoToken(p) && !included.has(p.slug)).length;
   const radar: RadarData = {
     as_of: snapshot.as_of, source: snapshot.source, floor_usd: snapshot.floor_usd, model, model_version: MODEL_VERSION,
+    accounting: { snapshot_protocols: snapshot.protocols.length, token_recorded: tokenRecordedCount, ranked_no_token: board.length, no_token_set_aside: noTokenSetAside },
     watchlist_size: snapshot.watchlist.length, board_size: board.length, early_size: early.length, live_size: live.length,
     peer_count: peers.global.values.length, global_multiple: round4(peers.global.median), category_peer_counts: categoryPeerCounts,
-    age_fit: ageFit, age_validation: fitValidation(records, model, snapshot.as_of),
+    size_fit: peers.sizeFit, age_fit: ageFit, age_validation: fitValidation(records, model, snapshot.as_of),
+    odds_validation: fitOddsValidation(snapshot.protocols, model, snapshot.as_of),
     bootstrap: { replicates: model.bootstrap_replicates, seed: bootstrap.seed, interval_percent: model.bootstrap_interval * 100 },
     gas_estimates: GAS_ESTIMATES,
     rows: board.map((r) => ({
@@ -360,6 +476,7 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
       change_7d: r.change_7d, mcap_usd: r.mcap_usd, listed_at: r.listed_at, age_days: r.age_days,
       days_since_listed: r.days_since_listed, implied_value_usd: r.implied_value_usd,
       implied_low_usd: r.model.implied_low_usd, implied_high_usd: r.model.implied_high_usd,
+      conditional_launch_value_usd: r.model.conditional_launch_value_usd, peer_token_rate: r.model.peer_token_rate,
       peer_multiple: r.model.selected_multiple, peer_count: r.model.peers_used, peer_basis: r.model.peer_basis,
       confidence: r.model.confidence, rank_low: r.model.bootstrap_rank_low, rank_high: r.model.bootstrap_rank_high,
       age_multiplier: r.model.age_multiplier, is_watchlist: watchlist.has(r.slug), farm_steps: r.farm_steps,

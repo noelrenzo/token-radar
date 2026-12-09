@@ -33,8 +33,12 @@
     var errorHelp = v.age_improved_median_error === null ? 'did not change the measured median error' : v.age_improved_median_error ? 'lowered the measured median error' : 'raised the measured median error';
     var rankHelp = v.age_improved_rank_correlation === null ? 'did not change measured rank correlation' : v.age_improved_rank_correlation ? 'raised measured rank correlation' : 'lowered measured rank correlation';
     $('#age-result').textContent = 'On ' + v.sample_size + ' leave-one-out token peers, the fitted age term ' + errorHelp + ' and ' + rankHelp + '. These are cross-sectional checks on this snapshot, not a future-market guarantee.';
-    $('#age-fit-summary').textContent = 'OLS log(mcap / TVL) slope β = ' + fit.beta.toFixed(4) + ', centered at ' + Math.round(fit.center_age_days).toLocaleString() + ' listed days; fit sample n = ' + fit.sample_size + ', R² = ' + fixed(fit.r_squared, 3) + '.';
+    var curve = D.size_fit;
+    $('#age-fit-summary').textContent = 'Huber size curve: log(mcap) = ' + curve.intercept.toFixed(3) + ' + ' + curve.slope.toFixed(3) + ' × centered log(TVL), fitted on ' + curve.peer_count + ' token peers (R² ' + fixed(curve.r_squared, 3) + '). Age OLS slope = ' + fit.beta.toFixed(4) + ' at ' + Math.round(fit.center_age_days).toLocaleString() + ' listed days; age fit n = ' + fit.sample_size + '.';
     $('#bootstrap-note').textContent = D.bootstrap.interval_percent + '% seeded-bootstrap rank band from ' + D.bootstrap.replicates + ' resamples · seed ' + D.bootstrap.seed + ' · deterministic from snapshot date.';
+    var o = D.odds_validation;
+    var oddsEffect = o.peer_brier_improved === null ? 'The peer rate did not change measured Brier score.' : o.peer_brier_improved ? 'The peer rate lowered Brier error versus the global base rate.' : 'The peer rate raised Brier error versus the global base rate.';
+    $('#odds-summary').textContent = o.folds + '-fold held-out record-status check across ' + o.sample_size + ' protocols (' + o.tokenized_count + ' with a token recorded): Brier ' + fixed(o.brier_global, 3) + ' global vs ' + fixed(o.brier_peer, 3) + ' category × age; AUC ' + fixed(o.auc_global, 3) + ' vs ' + fixed(o.auc_peer, 3) + '. ' + oddsEffect + ' This rate summarizes the snapshot, not the chance or timing of a future launch.';
     var gas = D.gas_estimates;
     $('#gas-note').textContent = 'Planning gas per transaction: Ethereum $' + gas.ethereum_l1 + ' · EVM L2 $' + gas.evm_l2 + ' · Polygon $' + gas.polygon + ' · Solana $' + gas.solana + ' · BNB $' + gas.bnb_chain + ' · Avalanche $' + gas.avalanche + ' · Sui/Aptos $' + gas.sui_aptos + ' · Tron $' + gas.tron + ' · other $' + gas.other + '. Estimates are static, not live quotes.';
   }
@@ -55,7 +59,7 @@
     set('#count-peers', D.peer_count);
     set('#tab-all-count', D.board_size);
     set('#floor-m', Math.round(D.floor_usd / 1e6));
-    set('#coverage-copy', D.watchlist_size + ' watchlist protocols covered · ' + D.early_size + ' additional candidates below the $' + Math.round(D.floor_usd / 1e6) + 'M floor.');
+    set('#coverage-copy', D.accounting.snapshot_protocols + ' protocols screened · ' + D.accounting.ranked_no_token + ' ranked (' + D.watchlist_size + ' on watchlist) · ' + D.accounting.token_recorded + ' token records · ' + D.accounting.no_token_set_aside + ' no-token records set aside.');
     set('#source-copy', D.source);
     renderValidation();
     var categories = Array.from(new Set(D.rows.map(function (r) { return r.category || 'Uncategorized'; }))).sort();
@@ -131,7 +135,7 @@
     trh.appendChild(sortButton('PROTOCOL', 'name'));
     trh.appendChild(sortButton('TVL', 'tvl'));
     trh.appendChild(sortButton('7D TVL', 'growth'));
-    trh.appendChild(sortButton(live ? 'MARKET CAP' : 'IMPLIED VALUE · USD', 'value'));
+    trh.appendChild(sortButton(live ? 'MARKET CAP' : 'ODDS-ADJUSTED VALUE', 'value'));
     trh.appendChild(node('th', '', live ? 'RECORD' : 'PEER SIGNAL'));
     trh.appendChild(node('th', '', live ? 'STATUS' : 'SET'));
     head.appendChild(trh); table.appendChild(head);
@@ -158,7 +162,7 @@
       value.appendChild(node('span', 'value-main', money(amount)));
       if (!live) value.appendChild(node('div', 'value-range', money(r.implied_low_usd) + ' — ' + money(r.implied_high_usd)));
       tr.appendChild(value);
-      tr.appendChild(node('td', live ? '' : 'confidence ' + r.confidence, live ? (r.mcap_usd == null ? 'No cap listed' : 'Market cap') : r.peer_count + ' ' + r.peer_basis + ' peers · ' + r.confidence));
+      tr.appendChild(node('td', live ? '' : 'confidence ' + r.confidence, live ? (r.mcap_usd == null ? 'No cap listed' : 'Market cap') : Math.round(r.peer_token_rate * 100) + '% token-record peers · ' + r.peer_count + ' value comps'));
       var badge = node('td'); badge.appendChild(node('span', r.is_watchlist ? 'pill watch' : 'pill', live ? 'TOKEN LIVE' : r.is_watchlist ? 'WATCHLIST' : 'EARLY')); tr.appendChild(badge);
       body.appendChild(tr);
     });
@@ -171,7 +175,7 @@
   }
   function openDetails(r, live) {
     detail.replaceChildren();
-    detail.appendChild(node('div', 'dialog-kicker', live ? 'LIVE TOKEN · SNAPSHOT RECORD' : (r.is_watchlist ? 'WATCHLIST FLOOR' : 'EARLY RADAR') + ' · RANK ' + String(r.rank).padStart(2, '0')));
+    detail.appendChild(node('div', 'dialog-kicker', live ? 'LIVE TOKEN · SNAPSHOT RECORD' : (r.is_watchlist ? 'WATCHLIST FLOOR' : 'OFF-WATCHLIST CANDIDATE') + ' · RANK ' + String(r.rank).padStart(2, '0')));
     detail.appendChild(node('h2', 'detail-title', r.name));
     detail.appendChild(node('div', 'detail-sub', (r.category || 'Uncategorized') + ' · ' + ((r.chains || []).join(', ') || 'Chain not listed') + ' · first listed ' + age(r.age_days)));
     if (live) {
@@ -182,14 +186,14 @@
       detail.appendChild(node('p', 'model-note', 'This protocol is shown for context and is not part of the pre-token value ranking.'));
     } else {
       var stats2 = node('div', 'detail-stats');
-      [['Implied value', money(r.implied_value_usd)], ['TVL', money(r.tvl_usd)], ['Days since listed', r.days_since_listed == null ? 'Unknown' : r.days_since_listed.toLocaleString()], ['TVL change · 7d', pct(r.change_7d)], ['Peer multiple', r.peer_multiple.toFixed(2) + '×'], ['Age multiplier', r.age_multiplier.toFixed(3) + '×'], [r.peer_basis + ' peers used', r.peer_count], ['80% bootstrap rank', r.rank_low + '–' + r.rank_high], ['Confidence', r.confidence]].forEach(function (x) { var d = node('div'); d.appendChild(node('small', '', x[0])); d.appendChild(node('b', x[0] === 'Implied value' ? 'detail-value' : '', x[1])); stats2.appendChild(d); });
+      [['Odds-adjusted value', money(r.implied_value_usd)], ['Conditional cap estimate', money(r.conditional_launch_value_usd)], ['Peer token-record rate', Math.round(r.peer_token_rate * 100) + '%'], ['TVL', money(r.tvl_usd)], ['Days since listed', r.days_since_listed == null ? 'Unknown' : r.days_since_listed.toLocaleString()], ['TVL change · 7d', pct(r.change_7d)], ['Fitted peer multiple', r.peer_multiple.toFixed(2) + '×'], ['Age multiplier', r.age_multiplier.toFixed(3) + '×'], [r.peer_basis + ' value comps', r.peer_count], ['80% bootstrap rank', r.rank_low + '–' + r.rank_high], ['Confidence', r.confidence]].forEach(function (x) { var d = node('div'); d.appendChild(node('small', '', x[0])); d.appendChild(node('b', x[0] === 'Odds-adjusted value' ? 'detail-value' : '', x[1])); stats2.appendChild(d); });
       detail.appendChild(stats2);
       var range = node('div', 'range-block'); range.appendChild(node('b', '', money(r.implied_low_usd) + ' — ' + money(r.implied_high_usd)));
-      range.appendChild(node('p', '', 'Peer 25th–75th percentile range. This is a rough market-cap proxy from current TVL, not a launch prediction or token price.')); detail.appendChild(range);
+      range.appendChild(node('p', '', 'Range uses the fitted curve’s 25th–75th percentiles of held-out peer residuals, scaled by the category-age record rate. It is a snapshot-derived ranking estimate, not a token-price forecast.')); detail.appendChild(range);
       detail.appendChild(node('h3', 'detail-section-title', 'FARMING RESEARCH PLAN · 6 STEPS'));
       var ol = node('ol', 'steps'); (r.farm_steps || []).forEach(function (text) { ol.appendChild(node('li', '', text)); }); detail.appendChild(ol);
       detail.appendChild(node('h3', 'detail-section-title', 'WHY THIS ESTIMATE'));
-      detail.appendChild(node('p', 'model-note', 'The category median market-cap / TVL ratio is blended with the whole-snapshot median. A fitted age coefficient from tokenized peers adjusts days since listed; the panel below reports leave-one-out error and rank correlation with and without age. Seven-day TVL change has a capped ' + Math.round(D.model.growth_weight * 100) + '% weight.'));
+      detail.appendChild(node('p', 'model-note', 'A Huber size curve estimates conditional market cap from tokenized peers. The displayed peer token-record rate is smoothed by category and listed age; it is not a prediction that this protocol will issue a token. The audit reports held-out value error, rank correlation and token-record Brier/AUC. Seven-day TVL change has a capped ' + Math.round(D.model.growth_weight * 100) + '% weight.'));
     }
     if (!dialog.open) dialog.showModal();
   }
