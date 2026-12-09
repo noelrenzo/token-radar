@@ -66,6 +66,7 @@ export interface RadarRow {
   conditional_launch_value_usd: number; peer_token_rate: number; peer_multiple: number; peer_count: number;
   peer_basis: 'category' | 'global'; confidence: 'High' | 'Medium' | 'Low';
   rank_low: number; rank_high: number; age_multiplier: number; is_watchlist: boolean; farm_steps: string[];
+  farm_working_capital_usd: number; farm_fee_estimate_usd: number; farm_days: number;
 }
 export interface LiveRow { slug: string; name: string; category: string | null; chains: string[]; tvl_usd: number; mcap_usd: number | null; change_7d: number | null }
 export interface RadarData {
@@ -291,6 +292,13 @@ function capitalFor(p: SnapshotProtocol): number {
   if (p.tvl_usd >= 10_000_000) return 50;
   return 25;
 }
+function farmEconomics(p: SnapshotProtocol, age: number | null): { capital: number; fees: number; days: number } {
+  const category = (p.category ?? '').toLowerCase(), gas = gasPerTx(p.chains[0] || '');
+  let transactions = 4;
+  if (/dex|exchange|perpetual|derivative|futures/.test(category)) transactions = 5;
+  else if (/rwa|real.world/.test(category)) transactions = 3;
+  return { capital: capitalFor(p), fees: round4(gas * transactions), days: age !== null && age < 180 ? 30 : 21 };
+}
 function gasPerTx(chain: string): number {
   if (/ethereum/i.test(chain)) return GAS_ESTIMATES.ethereum_l1;
   if (/arbitrum|optimism|base|linea|scroll|zksync/i.test(chain)) return GAS_ESTIMATES.evm_l2;
@@ -471,7 +479,10 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     odds_validation: fitOddsValidation(snapshot.protocols, model, snapshot.as_of),
     bootstrap: { replicates: model.bootstrap_replicates, seed: bootstrap.seed, interval_percent: model.bootstrap_interval * 100 },
     gas_estimates: GAS_ESTIMATES,
-    rows: board.map((r) => ({
+    rows: board.map((r) => {
+      const p = index.get(r.slug)!;
+      const farm = farmEconomics(p, r.days_since_listed);
+      return {
       rank: r.rank, slug: r.slug, name: r.name, category: r.category, chains: r.chains, tvl_usd: r.tvl_usd,
       change_7d: r.change_7d, mcap_usd: r.mcap_usd, listed_at: r.listed_at, age_days: r.age_days,
       days_since_listed: r.days_since_listed, implied_value_usd: r.implied_value_usd,
@@ -480,7 +491,8 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
       peer_multiple: r.model.selected_multiple, peer_count: r.model.peers_used, peer_basis: r.model.peer_basis,
       confidence: r.model.confidence, rank_low: r.model.bootstrap_rank_low, rank_high: r.model.bootstrap_rank_high,
       age_multiplier: r.model.age_multiplier, is_watchlist: watchlist.has(r.slug), farm_steps: r.farm_steps,
-    })), live,
+      farm_working_capital_usd: farm.capital, farm_fee_estimate_usd: farm.fees, farm_days: farm.days,
+    }; }), live,
   };
   return { board, radar };
 }

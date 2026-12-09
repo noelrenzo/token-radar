@@ -27,7 +27,7 @@ This is a cross-sectional proxy, not a token launch or price prediction. A recor
 
 ## Farm research
 
-Each row includes a total working-capital-plus-fee budget, a duration, and category-specific steps for lending, DEX liquidity, perps, yield, RWA and other protocols. Every step includes an estimated dollar cost and time. Capital scales by TVL tier; network-fee assumptions vary by chain and are shown in the dashboard. Fees are static planning estimates, not live quotes, and no reward or airdrop is promised.
+Each row includes a total working-capital-plus-fee budget, a duration, and category-specific steps for lending, DEX liquidity, perps, yield, RWA and other protocols. Every step includes an estimated dollar cost and time. Capital scales by TVL tier; network-fee assumptions vary by chain and are shown in the dashboard. The offline field-plan builder combines selected protocols, capital, static fee estimates and longest duration against a budget you set. It does not connect a wallet or execute transactions. Fees are not live quotes, and no reward or airdrop is promised.
 
 ## Run
 

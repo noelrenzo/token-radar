@@ -4,7 +4,7 @@
   if (!D) return;
   var $ = function (s, root) { return (root || document).querySelector(s); };
   var app = $('#main'), frame = $('#table-frame'), dialog = $('#detail'), detail = $('#detail-content');
-  var state = { query: '', category: 'all', view: 'all', sort: 'rank', direction: 1 };
+  var state = { query: '', category: 'all', view: 'all', sort: 'rank', direction: 1, basket: [], budget: 1000 };
   var usd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 });
   function money(n) {
     if (n === null || n === undefined || !isFinite(n)) return '—';
@@ -49,6 +49,27 @@
     return e;
   }
   function set(id, text) { $(id).textContent = text; }
+  function renderFarmBasket() {
+    var chosen = state.basket.map(function (slug) { return D.rows.find(function (r) { return r.slug === slug; }); }).filter(Boolean).sort(function (a, b) { return a.rank - b.rank; });
+    var capital = chosen.reduce(function (s, r) { return s + r.farm_working_capital_usd; }, 0);
+    var fees = chosen.reduce(function (s, r) { return s + r.farm_fee_estimate_usd; }, 0);
+    var days = chosen.reduce(function (m, r) { return Math.max(m, r.farm_days); }, 0);
+    set('#farm-capital', money(capital)); set('#farm-fees', money(fees)); set('#farm-total', money(capital + fees));
+    set('#farm-days', days + (days === 1 ? ' day' : ' days'));
+    var fit = $('#farm-fit');
+    fit.className = 'planner-status' + (capital + fees > state.budget ? ' over-budget' : chosen.length ? ' within-budget' : '');
+    fit.textContent = !chosen.length ? 'ADD PLANS TO COMPARE' : capital + fees > state.budget ? money(capital + fees - state.budget) + ' OVER LIMIT' : money(state.budget - capital - fees) + ' REMAINING';
+    var list = $('#farm-list'); list.replaceChildren();
+    if (!chosen.length) { list.appendChild(node('div', 'farm-empty', 'Your queue is empty. Open a protocol card and add a plan to compare its budget.')); return; }
+    chosen.forEach(function (r) {
+      var item = node('article', 'farm-row'), info = node('div', 'farm-row-info');
+      info.appendChild(node('b', '', String(r.rank).padStart(2, '0') + ' / ' + r.name));
+      info.appendChild(node('span', '', money(r.farm_working_capital_usd) + ' capital + ' + money(r.farm_fee_estimate_usd) + ' fees · ' + r.farm_days + ' days'));
+      var remove = node('button', 'farm-remove', 'REMOVE'); remove.type = 'button'; remove.setAttribute('aria-label', 'Remove ' + r.name + ' from field plan');
+      remove.addEventListener('click', function () { state.basket = state.basket.filter(function (slug) { return slug !== r.slug; }); renderFarmBasket(); });
+      item.appendChild(info); item.appendChild(remove); list.appendChild(item);
+    });
+  }
   function setup() {
     set('#asof', D.as_of);
     set('#model-version', D.model_version);
@@ -62,6 +83,8 @@
     set('#coverage-copy', D.accounting.snapshot_protocols + ' protocols screened · ' + D.accounting.ranked_no_token + ' ranked (' + D.watchlist_size + ' on watchlist) · ' + D.accounting.token_recorded + ' token records · ' + D.accounting.no_token_set_aside + ' no-token records set aside.');
     set('#source-copy', D.source);
     renderValidation();
+    $('#farm-budget').addEventListener('input', function (e) { state.budget = Math.max(0, Number(e.target.value) || 0); renderFarmBasket(); });
+    renderFarmBasket();
     var categories = Array.from(new Set(D.rows.map(function (r) { return r.category || 'Uncategorized'; }))).sort();
     categories.forEach(function (name) { var opt = node('option', '', name); opt.value = name; $('#category').appendChild(opt); });
     $('#search').addEventListener('input', function (e) { state.query = e.target.value.trim().toLowerCase(); render(); });
@@ -191,6 +214,9 @@
       var range = node('div', 'range-block'); range.appendChild(node('b', '', money(r.implied_low_usd) + ' — ' + money(r.implied_high_usd)));
       range.appendChild(node('p', '', 'Range uses the fitted curve’s 25th–75th percentiles of held-out peer residuals, scaled by the category-age record rate. It is a snapshot-derived ranking estimate, not a token-price forecast.')); detail.appendChild(range);
       detail.appendChild(node('h3', 'detail-section-title', 'FARMING RESEARCH PLAN · 6 STEPS'));
+      var add = node('button', 'farm-add', state.basket.indexOf(r.slug) >= 0 ? 'ADDED TO FIELD PLAN' : 'ADD TO FIELD PLAN'); add.type = 'button'; add.setAttribute('aria-pressed', state.basket.indexOf(r.slug) >= 0 ? 'true' : 'false');
+      add.addEventListener('click', function () { if (state.basket.indexOf(r.slug) < 0) state.basket.push(r.slug); renderFarmBasket(); add.textContent = 'ADDED TO FIELD PLAN'; add.setAttribute('aria-pressed', 'true'); });
+      detail.appendChild(add);
       var ol = node('ol', 'steps'); (r.farm_steps || []).forEach(function (text) { ol.appendChild(node('li', '', text)); }); detail.appendChild(ol);
       detail.appendChild(node('h3', 'detail-section-title', 'WHY THIS ESTIMATE'));
       detail.appendChild(node('p', 'model-note', 'A Huber size curve estimates conditional market cap from tokenized peers. The displayed peer token-record rate is smoothed by category and listed age; it is not a prediction that this protocol will issue a token. The audit reports held-out value error, rank correlation and token-record Brier/AUC. Seven-day TVL change has a capped ' + Math.round(D.model.growth_weight * 100) + '% weight.'));

@@ -46,6 +46,15 @@
         <div class="table-frame" id="table-frame"></div>
       </section>
 
+      <section class="farm-planner" aria-labelledby="farm-title">
+        <div class="section-head"><div><div class="eyebrow"><span class="eyebrow-line"></span>PERSONAL RESEARCH QUEUE</div><h2 id="farm-title">Build a field plan<span class="title-dot">.</span></h2></div><span class="section-index">LOCAL <i>/</i> OFFLINE</span></div>
+        <p class="planner-intro">Add protocols from their research cards, then check the combined working capital, estimated network fees and longest plan window. Nothing is sent or connected.</p>
+        <div class="planner-controls"><label for="farm-budget">Maximum all-in budget <span>USD</span></label><div class="budget-input"><span>$</span><input id="farm-budget" type="number" min="0" step="50" value="1000" inputmode="decimal"></div><div class="planner-status" id="farm-fit" aria-live="polite"></div></div>
+        <div class="planner-summary"><article><small>WORKING CAPITAL</small><b id="farm-capital">$0</b></article><article><small>NETWORK FEES</small><b id="farm-fees">$0</b></article><article><small>ALL-IN ESTIMATE</small><b id="farm-total">$0</b></article><article><small>LONGEST PLAN</small><b id="farm-days">0 days</b></article></div>
+        <div id="farm-list" class="farm-list"><div class="farm-empty">Your queue is empty. Open a protocol card and add a plan to compare its budget.</div></div>
+        <small class="planner-caveat">Working capital remains allocated to positions; it is not a fee or a forecasted loss. Fees use static chain estimates. Longest plan is the maximum plan duration, not time spent continuously.</small>
+      </section>
+
       <section class="method-section" aria-labelledby="method-title">
         <div class="method-lead"><div class="eyebrow"><span class="eyebrow-line"></span>HOW TO READ IT</div><h2 id="method-title">A market anchor.<br><em>Not a crystal ball.</em></h2><p>A robust size curve estimates conditional market cap from the snapshot's live-token peers. A separate category-and-age peer rate scales the board value; it describes recorded token prevalence, not future issuance.</p></div>
         <div class="method-steps"><article><span class="step-num">01</span><div><h3>Fit the market's size curve</h3><p>Huber regression fits log market cap against log TVL; category residuals shrink toward the pooled curve.</p></div></article><article><span class="step-num">02</span><div><h3>Calibrate peer token prevalence</h3><p>A smoothed category × listed-age cell estimates how often similar protocols carry a token record.</p></div></article><article><span class="step-num">03</span><div><h3>Keep momentum modest</h3><p>The fitted age term and capped seven-day TVL change adjust conditional value. Every fitted effect is shown with held-out checks.</p></div></article><div class="formula-card"><span>BOARD VALUE</span><code>conditional cap x peer-record rate</code><span>RANGE = FITTED PEER RESIDUALS</span></div></div>
