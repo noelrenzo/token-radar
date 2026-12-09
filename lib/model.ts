@@ -15,7 +15,7 @@ export const MODEL: ModelConstants = {
   growth_floor: -50, growth_cap: 100, growth_weight: 0.12, early_rows: 160, live_rows: 24,
   bootstrap_replicates: 250, bootstrap_interval: 0.8,
 };
-export const MODEL_VERSION = 'huber-peer-logistic-bootstrap-4';
+export const MODEL_VERSION = 'huber-peer-logistic-crossfit-bootstrap-5';
 const DAY_MS = 86_400_000;
 const VERSIONED = /\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/;
 const PRODUCT_WORD = /\b(wrapped|staked|staking)\b/i;
@@ -34,6 +34,10 @@ export interface AgeValidation {
   spearman_with_age: number | null;
   age_improved_median_error: boolean | null;
   age_improved_rank_correlation: boolean | null;
+  fivefold: {
+    sample_size: number; median_abs_error_pct_no_age: number | null; median_abs_error_pct_with_age: number | null;
+    spearman_no_age: number | null; spearman_with_age: number | null;
+  };
 }
 export interface OddsValidation {
   sample_size: number; folds: number; tokenized_count: number; brier_global: number | null; brier_peer: number | null;
@@ -323,8 +327,9 @@ function tokenFold(slug: string, folds: number): number {
   for (let i = 0; i < slug.length; i++) hash = Math.imul(hash ^ slug.charCodeAt(i), 16777619) >>> 0;
   return hash % folds;
 }
-function fitOddsValidation(protocols: SnapshotProtocol[], asOf: string): { report: OddsValidation; deployment: OddsModel } {
+function fitOddsValidation(protocols: SnapshotProtocol[], asOf: string): { report: OddsValidation; crossfitRates: Map<string, number> } {
   const folds = 5, actual: number[] = [];
+  const crossfitRates = new Map<string, number>();
   const foldBaseBrier: number[] = [], foldPeerBrier: number[] = [], foldBaseAuc: number[] = [], foldPeerAuc: number[] = [], chosenC: number[] = [];
   for (let fold = 0; fold < folds; fold++) {
     const train = protocols.filter((p) => tokenFold(p.slug, folds) !== fold);
@@ -347,6 +352,7 @@ function fitOddsValidation(protocols: SnapshotProtocol[], asOf: string): { repor
     for (const held of test) {
       const y = tokenRecorded(held) ? 1 : 0, prediction = predictOdds(odds, held, asOf);
       actual.push(y);
+      crossfitRates.set(held.slug, prediction);
       foldY.push(y); foldBase.push(globalRate); foldPeer.push(prediction);
     }
     foldBaseBrier.push(foldY.reduce((s, y, i) => s + (foldBase[i]! - y) ** 2, 0) / foldY.length);
@@ -356,13 +362,13 @@ function fitOddsValidation(protocols: SnapshotProtocol[], asOf: string): { repor
   }
   const mean = (xs: number[]) => xs.length ? round4(xs.reduce((s, x) => s + x, 0) / xs.length) : null;
   const baseBrier = mean(foldBaseBrier), peerBrier = mean(foldPeerBrier);
-  const deploymentC = median(chosenC.slice().sort((a, b) => a - b));
   return {
-    deployment: fitOddsModel(protocols, asOf, deploymentC),
+    crossfitRates,
     report: {
       sample_size: actual.length, folds: foldBaseBrier.length, tokenized_count: actual.reduce((s, x) => s + x, 0),
       brier_global: baseBrier, brier_peer: peerBrier, auc_global: mean(foldBaseAuc), auc_peer: mean(foldPeerAuc),
-      peer_brier_improved: baseBrier !== null && peerBrier !== null ? peerBrier < baseBrier : null, selected_c: deploymentC,
+      peer_brier_improved: baseBrier !== null && peerBrier !== null ? peerBrier < baseBrier : null,
+      selected_c: median(chosenC.slice().sort((a, b) => a - b)),
     },
   };
 }
@@ -463,6 +469,19 @@ function fitValidation(records: PeerRecord[], model: ModelConstants, asOf: strin
     errors1.push(Math.abs(withAge / truth - 1) * 100);
     actual.push(truth); pred0.push(noAge); pred1.push(withAge);
   }
+  const foldActual: number[] = [], foldPred0: number[] = [], foldPred1: number[] = [];
+  for (let fold = 0; fold < 5; fold++) {
+    const train = records.filter((r) => tokenFold(r.p.slug, 5) !== fold), test = subjects.filter((r) => tokenFold(r.p.slug, 5) === fold);
+    if (train.length < 3 || !test.length) continue;
+    const peers = makePeerData(train), ageFit = fitAge(train);
+    for (const held of test) {
+      foldActual.push(held.p.mcap_usd!);
+      foldPred0.push(scoreValue(held.p, peers, ageFit, model, asOf, false).implied);
+      foldPred1.push(scoreValue(held.p, peers, ageFit, model, asOf, true).implied);
+    }
+  }
+  const foldErrors0 = foldActual.map((truth, i) => Math.abs(foldPred0[i]! / truth - 1) * 100).sort((a, b) => a - b);
+  const foldErrors1 = foldActual.map((truth, i) => Math.abs(foldPred1[i]! / truth - 1) * 100).sort((a, b) => a - b);
   return {
     sample_size: actual.length,
     median_abs_error_pct_no_age: errors0.length ? round4(median(errors0.slice().sort((a, b) => a - b))) : null,
@@ -470,6 +489,12 @@ function fitValidation(records: PeerRecord[], model: ModelConstants, asOf: strin
     spearman_no_age: spearman(actual, pred0), spearman_with_age: spearman(actual, pred1),
     age_improved_median_error: errors0.length ? median(errors1.slice().sort((a, b) => a - b)) < median(errors0.slice().sort((a, b) => a - b)) : null,
     age_improved_rank_correlation: spearman(actual, pred1) !== null && spearman(actual, pred0) !== null ? spearman(actual, pred1)! > spearman(actual, pred0)! : null,
+    fivefold: {
+      sample_size: foldActual.length,
+      median_abs_error_pct_no_age: foldErrors0.length ? round4(median(foldErrors0)) : null,
+      median_abs_error_pct_with_age: foldErrors1.length ? round4(median(foldErrors1)) : null,
+      spearman_no_age: spearman(foldActual, foldPred0), spearman_with_age: spearman(foldActual, foldPred1),
+    },
   };
 }
 function ranked(values: number[]): number[] {
@@ -504,7 +529,7 @@ function rankBootstrap(protocols: SnapshotProtocol[], records: PeerRecord[], tok
   for (let sample = 0; sample < model.bootstrap_replicates; sample++) {
     const boot = Array.from({ length: records.length }, () => records[Math.floor(random() * records.length)]!);
     const peers = makePeerData(boot), ageFit = fitAge(boot);
-    const order = protocols.map((p) => ({ p, value: scoreValue(p, peers, ageFit, model, asOf, true).implied * (tokenRates.get(p.slug) ?? 0.5) }))
+    const order = protocols.map((p) => ({ p, value: scoreValue(p, peers, ageFit, model, asOf, true).implied * tokenRates.get(p.slug)! }))
       .sort((a, b) => b.value - a.value || a.p.slug.localeCompare(b.p.slug));
     order.forEach((entry, i) => ranks.get(entry.p.slug)!.push(i + 1));
   }
@@ -524,11 +549,11 @@ function comparator(a: { value: number; p: SnapshotProtocol }, b: { value: numbe
 export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): { board: BoardRow[]; radar: RadarData } {
   const index = new Map(snapshot.protocols.map((p) => [p.slug, p]));
   const watchlist = new Set(snapshot.watchlist), records = peerRecords(snapshot), peers = makePeerData(records), ageFit = fitAge(records);
-  const oddsFit = fitOddsValidation(snapshot.protocols, snapshot.as_of), oddsModel = oddsFit.deployment;
-  const tokenRates = new Map(snapshot.protocols.map((p) => [p.slug, predictOdds(oddsModel, p, snapshot.as_of)]));
+  const oddsFit = fitOddsValidation(snapshot.protocols, snapshot.as_of), tokenRates = oddsFit.crossfitRates;
+  if (tokenRates.size !== snapshot.protocols.length) throw new Error(`token-record cross-fit produced ${tokenRates.size} rates for ${snapshot.protocols.length} protocols`);
   const estimateOne = (p: SnapshotProtocol) => ({
     p,
-    model: estimate(p, peers, ageFit, model, snapshot.as_of, tokenRates.get(p.slug) ?? 0.5),
+    model: estimate(p, peers, ageFit, model, snapshot.as_of, tokenRates.get(p.slug)!),
   });
   const included = new Map<string, ReturnType<typeof estimateOne>>();
   for (const slug of snapshot.watchlist) { const p = index.get(slug); if (p) included.set(slug, estimateOne(p)); }

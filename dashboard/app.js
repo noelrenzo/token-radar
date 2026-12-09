@@ -21,10 +21,10 @@
     var v = D.age_validation, fit = D.age_fit;
     var host = $('#validation-results'); host.replaceChildren();
     var table = node('table', 'validation-table'), head = node('thead'), hr = node('tr');
-    ['LEAVE-ONE-OUT', 'MEDIAN ABS ERROR', 'SPEARMAN RANK'].forEach(function (x) { hr.appendChild(node('th', '', x)); });
+    ['VALIDATION / TERM', 'MEDIAN ABS ERROR', 'SPEARMAN RANK'].forEach(function (x) { hr.appendChild(node('th', '', x)); });
     head.appendChild(hr); table.appendChild(head);
     var body = node('tbody');
-    [['No age term', v.median_abs_error_pct_no_age, v.spearman_no_age], ['Fitted age term', v.median_abs_error_pct_with_age, v.spearman_with_age]].forEach(function (row) {
+    [['LOO · no age', v.median_abs_error_pct_no_age, v.spearman_no_age], ['LOO · fitted age', v.median_abs_error_pct_with_age, v.spearman_with_age], ['5-fold · no age', v.fivefold.median_abs_error_pct_no_age, v.fivefold.spearman_no_age], ['5-fold · fitted age', v.fivefold.median_abs_error_pct_with_age, v.fivefold.spearman_with_age]].forEach(function (row) {
       var tr = node('tr'); tr.appendChild(node('td', '', row[0]));
       tr.appendChild(node('td', '', row[1] == null ? 'n/a' : row[1].toFixed(1) + '%'));
       tr.appendChild(node('td', '', fixed(row[2], 3))); body.appendChild(tr);
@@ -32,13 +32,14 @@
     table.appendChild(body); host.appendChild(table);
     var errorHelp = v.age_improved_median_error === null ? 'did not change the measured median error' : v.age_improved_median_error ? 'lowered the measured median error' : 'raised the measured median error';
     var rankHelp = v.age_improved_rank_correlation === null ? 'did not change measured rank correlation' : v.age_improved_rank_correlation ? 'raised measured rank correlation' : 'lowered measured rank correlation';
-    $('#age-result').textContent = 'On ' + v.sample_size + ' leave-one-out token peers, the fitted age term ' + errorHelp + ' and ' + rankHelp + '. These are cross-sectional checks on this snapshot, not a future-market guarantee.';
+    var f = v.fivefold, foldError = f.median_abs_error_pct_with_age < f.median_abs_error_pct_no_age ? 'lowered' : 'raised', foldRank = f.spearman_with_age > f.spearman_no_age ? 'raised' : 'lowered';
+    $('#age-result').textContent = 'On ' + v.sample_size + ' leave-one-out token peers, age ' + errorHelp + ' and ' + rankHelp + '. In a separate five-fold holdout across ' + f.sample_size + ' peers, age ' + foldError + ' median error and ' + foldRank + ' rank correlation. These are cross-sectional checks on this snapshot, not a future-market guarantee.';
     var curve = D.size_fit;
     $('#age-fit-summary').textContent = 'Huber size curve: log(mcap) = ' + curve.intercept.toFixed(3) + ' + ' + curve.slope.toFixed(3) + ' × centered log(TVL), fitted on ' + curve.peer_count + ' token peers (R² ' + fixed(curve.r_squared, 3) + '). Age OLS slope = ' + fit.beta.toFixed(4) + ' at ' + Math.round(fit.center_age_days).toLocaleString() + ' listed days; age fit n = ' + fit.sample_size + '.';
     $('#bootstrap-note').textContent = D.bootstrap.interval_percent + '% seeded rank band from ' + D.bootstrap.replicates + ' value-peer resamples · token-record model fixed · seed ' + D.bootstrap.seed + '.';
     var o = D.odds_validation;
     var oddsEffect = o.peer_brier_improved === null ? 'The peer rate did not change measured Brier score.' : o.peer_brier_improved ? 'The peer rate lowered Brier error versus the global base rate.' : 'The peer rate raised Brier error versus the global base rate.';
-    $('#odds-summary').textContent = 'Nested five-fold holdout across ' + o.sample_size + ' protocols (' + o.tokenized_count + ' with a token recorded), with regularization selected inside each training fold (median C=' + o.selected_c + '): Brier ' + fixed(o.brier_global, 3) + ' for a training-fold base rate vs ' + fixed(o.brier_peer, 3) + ' for the multifeature record model; within-fold AUC ' + fixed(o.auc_global, 3) + ' vs ' + fixed(o.auc_peer, 3) + '. Inputs are category, first listed chain, TVL tier, listing-age band and seven-day-growth band plus continuous TVL, age and growth. ' + oddsEffect + ' This models token records in this snapshot, not future issuance.';
+    $('#odds-summary').textContent = 'Nested five-fold holdout across ' + o.sample_size + ' protocols (' + o.tokenized_count + ' with a token recorded), with regularization selected inside each training fold (median C=' + o.selected_c + '): Brier ' + fixed(o.brier_global, 3) + ' for a training-fold base rate vs ' + fixed(o.brier_peer, 3) + ' for the multifeature record model; within-fold AUC ' + fixed(o.auc_global, 3) + ' vs ' + fixed(o.auc_peer, 3) + '. Each board rate is out of fold, excluding its own record label. Inputs are category, first listed chain, TVL tier, listing-age band and seven-day-growth band plus continuous TVL, age and growth. ' + oddsEffect + ' This models token records in this snapshot, not future issuance.';
     var gas = D.gas_estimates;
     $('#gas-note').textContent = 'Planning gas per transaction: Ethereum $' + gas.ethereum_l1 + ' · EVM L2 $' + gas.evm_l2 + ' · Polygon $' + gas.polygon + ' · Solana $' + gas.solana + ' · BNB $' + gas.bnb_chain + ' · Avalanche $' + gas.avalanche + ' · Sui/Aptos $' + gas.sui_aptos + ' · Tron $' + gas.tron + ' · other $' + gas.other + '. Estimates are static, not live quotes.';
   }
