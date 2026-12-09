@@ -8,14 +8,14 @@ export interface Snapshot { as_of: string; source: string; floor_usd: number; pr
 export interface ModelConstants {
   peer_min_multiple: number; peer_max_multiple: number; category_min_peers: number; category_prior_peers: number;
   growth_floor: number; growth_cap: number; growth_weight: number; early_rows: number; live_rows: number;
-  bootstrap_replicates: number; bootstrap_interval: number; token_category_prior: number; token_cell_prior: number;
+  bootstrap_replicates: number; bootstrap_interval: number;
 }
 export const MODEL: ModelConstants = {
   peer_min_multiple: 0.02, peer_max_multiple: 2, category_min_peers: 5, category_prior_peers: 8,
   growth_floor: -50, growth_cap: 100, growth_weight: 0.12, early_rows: 160, live_rows: 24,
-  bootstrap_replicates: 250, bootstrap_interval: 0.8, token_category_prior: 12, token_cell_prior: 8,
+  bootstrap_replicates: 250, bootstrap_interval: 0.8,
 };
-export const MODEL_VERSION = 'huber-peer-odds-bootstrap-3';
+export const MODEL_VERSION = 'huber-peer-logistic-bootstrap-4';
 const DAY_MS = 86_400_000;
 const VERSIONED = /\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/;
 const PRODUCT_WORD = /\b(wrapped|staked|staking)\b/i;
@@ -37,7 +37,7 @@ export interface AgeValidation {
 }
 export interface OddsValidation {
   sample_size: number; folds: number; tokenized_count: number; brier_global: number | null; brier_peer: number | null;
-  auc_global: number | null; auc_peer: number | null; peer_brier_improved: boolean | null;
+  auc_global: number | null; auc_peer: number | null; peer_brier_improved: boolean | null; selected_c: number;
 }
 export interface AgeFit { beta: number; center_log_age: number; center_age_days: number; sample_size: number; r_squared: number | null }
 export interface SizeFit {
@@ -236,19 +236,80 @@ function ageCell(asOf: string, p: SnapshotProtocol): string {
   if (days < 1_825) return '3-5y';
   return '5y+';
 }
-function peerTokenRate(p: SnapshotProtocol, protocols: SnapshotProtocol[], asOf: string, model: ModelConstants): { rate: number; peers: number; basis: string } {
-  const peers = protocols.filter((x) => x.slug !== p.slug);
-  if (!peers.length) return { rate: 0.5, peers: 0, basis: 'global prior' };
-  const positives = peers.filter(tokenRecorded).length;
-  const global = (positives + 1) / (peers.length + 2);
-  const category = peers.filter((x) => categoryOf(x) === categoryOf(p));
-  const categoryPositive = category.filter(tokenRecorded).length;
-  const categoryRate = (categoryPositive + global * model.token_category_prior) / (category.length + model.token_category_prior);
-  if (ageCell(asOf, p) === 'unknown') return { rate: categoryRate, peers: category.length, basis: 'category' };
-  const cell = category.filter((x) => ageCell(asOf, x) === ageCell(asOf, p));
-  const cellPositive = cell.filter(tokenRecorded).length;
-  const rate = (cellPositive + categoryRate * model.token_cell_prior) / (cell.length + model.token_cell_prior);
-  return { rate, peers: cell.length, basis: cell.length >= 5 ? 'category × age' : 'shrunk category × age' };
+interface OddsFeatures { numeric: number[]; groups: string[]; label: number }
+interface OddsModel { means: number[]; scales: number[]; levels: string[][]; coefficients: number[] }
+const ODDS_CANDIDATES = [0.1, 0.3, 1];
+function oddsFeatures(p: SnapshotProtocol, asOf: string): OddsFeatures {
+  const cat = categoryOf(p), chain = p.chains[0] || 'Unknown', days = ageDays(asOf, p.listed_at);
+  const age = ageCell(asOf, p), tvl = p.tvl_usd < 50_000_000 ? 'lt50m' : p.tvl_usd < 250_000_000 ? '50-250m' : p.tvl_usd < 1_000_000_000 ? '250m-1b' : p.tvl_usd < 5_000_000_000 ? '1-5b' : '5b+';
+  const rawGrowth = p.change_7d, growth = rawGrowth === null ? 'missing' : rawGrowth < -10 ? 'falling' : rawGrowth < 10 ? 'flat' : rawGrowth < 50 ? 'rising' : 'surging';
+  return {
+    numeric: [Math.log(Math.max(1, p.tvl_usd)), days === null ? 0 : Math.log1p(days), days === null ? 1 : 0,
+      rawGrowth === null ? 0 : Math.max(-50, Math.min(100, rawGrowth)), rawGrowth === null ? 1 : 0],
+    groups: [cat, chain, tvl, age, growth, `${cat}|${age}`, `${cat}|${tvl}`, `${cat}|${growth}`],
+    label: tokenRecorded(p) ? 1 : 0,
+  };
+}
+function oddsVector(f: OddsFeatures, model: Pick<OddsModel, 'means' | 'scales' | 'levels'>): number[] {
+  const out = [1];
+  for (let i = 0; i < f.numeric.length; i++) out.push((f.numeric[i]! - model.means[i]!) / model.scales[i]!);
+  for (let g = 0; g < f.groups.length; g++) {
+    const value = model.levels[g]!.includes(f.groups[g]!) ? f.groups[g]! : model.levels[g]!.includes('__other__') ? '__other__' : '';
+    for (const level of model.levels[g]!) out.push(value !== '' && value === level ? 1 : 0);
+  }
+  return out;
+}
+function oddsLoss(rows: number[][], labels: number[], beta: number[], lambda: number): number {
+  let loss = 0;
+  for (let i = 0; i < rows.length; i++) {
+    const x = rows[i]!; let z = 0; for (let j = 0; j < beta.length; j++) z += x[j]! * beta[j]!;
+    loss += Math.max(z, 0) - labels[i]! * z + Math.log1p(Math.exp(-Math.abs(z)));
+  }
+  for (let j = 1; j < beta.length; j++) loss += 0.5 * lambda * beta[j]! * beta[j]!;
+  return loss / rows.length;
+}
+function fitOddsModel(protocols: SnapshotProtocol[], asOf: string, c = 0.3): OddsModel {
+  const features = protocols.map((p) => oddsFeatures(p, asOf)), n = features.length, width = features[0]?.numeric.length ?? 5;
+  const means = Array.from({ length: width }, (_, j) => features.reduce((s, f) => s + f.numeric[j]!, 0) / Math.max(1, n));
+  const scales = Array.from({ length: width }, (_, j) => {
+    const variance = features.reduce((s, f) => s + (f.numeric[j]! - means[j]!) ** 2, 0) / Math.max(1, n);
+    return variance > 1e-12 ? Math.sqrt(variance) : 1;
+  });
+  const levels = Array.from({ length: features[0]?.groups.length ?? 8 }, (_, g) => {
+    const counts = new Map<string, number>(); for (const f of features) counts.set(f.groups[g]!, (counts.get(f.groups[g]!) ?? 0) + 1);
+    const common = [...counts].filter(([, count]) => count >= 5).map(([value]) => value).sort();
+    if ([...counts.values()].some((count) => count < 5)) common.push('__other__');
+    return common;
+  });
+  const shell = { means, scales, levels }, rows = features.map((f) => oddsVector(f, shell)), labels = features.map((f) => f.label);
+  const lambda = 1 / (c * Math.max(1, n));
+  const dim = rows[0]?.length ?? 1, positives = labels.reduce((s, y) => s + y, 0), prevalence = (positives + 1) / (n + 2);
+  let beta = new Array<number>(dim).fill(0); beta[0] = Math.log(prevalence / (1 - prevalence));
+  for (let iteration = 0; iteration < 500; iteration++) {
+    const gradient = new Array<number>(dim).fill(0);
+    for (let i = 0; i < n; i++) {
+      const x = rows[i]!; let z = 0; for (let j = 0; j < dim; j++) z += x[j]! * beta[j]!;
+      const probability = z >= 0 ? 1 / (1 + Math.exp(-z)) : Math.exp(z) / (1 + Math.exp(z)), error = probability - labels[i]!;
+      for (let j = 0; j < dim; j++) gradient[j] += error * x[j]! / n;
+    }
+    for (let j = 1; j < dim; j++) gradient[j] += lambda * beta[j]!;
+    const norm = Math.sqrt(gradient.reduce((s, g) => s + g * g, 0));
+    if (norm < 1e-7) break;
+    const current = oddsLoss(rows, labels, beta, lambda), square = norm * norm; let stepSize = 1, candidate = beta;
+    for (let search = 0; search < 24; search++) {
+      candidate = beta.map((b, j) => b - stepSize * gradient[j]!);
+      if (oddsLoss(rows, labels, candidate, lambda) <= current - 1e-4 * stepSize * square) break;
+      stepSize *= 0.5;
+    }
+    beta = candidate;
+    if (stepSize < 1e-7) break;
+  }
+  return { ...shell, coefficients: beta };
+}
+function predictOdds(model: OddsModel, p: SnapshotProtocol, asOf: string): number {
+  const x = oddsVector(oddsFeatures(p, asOf), model); let z = 0;
+  for (let j = 0; j < x.length; j++) z += x[j]! * model.coefficients[j]!;
+  return z >= 0 ? 1 / (1 + Math.exp(-z)) : Math.exp(z) / (1 + Math.exp(z));
 }
 function auc(actual: number[], predicted: number[]): number | null {
   if (actual.length !== predicted.length || actual.length < 3 || actual.every((x) => x === actual[0])) return null;
@@ -262,25 +323,47 @@ function tokenFold(slug: string, folds: number): number {
   for (let i = 0; i < slug.length; i++) hash = Math.imul(hash ^ slug.charCodeAt(i), 16777619) >>> 0;
   return hash % folds;
 }
-function fitOddsValidation(protocols: SnapshotProtocol[], model: ModelConstants, asOf: string): OddsValidation {
-  const folds = 5, actual: number[] = [], basePred: number[] = [], peerPred: number[] = [];
-  const globalRate = (protocols.filter(tokenRecorded).length + 1) / (protocols.length + 2);
+function fitOddsValidation(protocols: SnapshotProtocol[], asOf: string): { report: OddsValidation; deployment: OddsModel } {
+  const folds = 5, actual: number[] = [];
+  const foldBaseBrier: number[] = [], foldPeerBrier: number[] = [], foldBaseAuc: number[] = [], foldPeerAuc: number[] = [], chosenC: number[] = [];
   for (let fold = 0; fold < folds; fold++) {
     const train = protocols.filter((p) => tokenFold(p.slug, folds) !== fold);
     const test = protocols.filter((p) => tokenFold(p.slug, folds) === fold);
-    if (train.length < 2) continue;
-    for (const held of test) {
-      actual.push(tokenRecorded(held) ? 1 : 0);
-      basePred.push(globalRate);
-      peerPred.push(peerTokenRate(held, train, asOf, model).rate);
+    if (train.length < 2 || !test.length) continue;
+    let selected = ODDS_CANDIDATES[0]!, bestLoss = Infinity;
+    for (const c of ODDS_CANDIDATES) {
+      let loss = 0, count = 0;
+      for (let inner = 0; inner < 3; inner++) {
+        const fit = train.filter((p) => tokenFold(p.slug, 3) !== inner), valid = train.filter((p) => tokenFold(p.slug, 3) === inner);
+        if (fit.length < 2 || !valid.length) continue;
+        const candidate = fitOddsModel(fit, asOf, c);
+        for (const held of valid) { const error = predictOdds(candidate, held, asOf) - (tokenRecorded(held) ? 1 : 0); loss += error * error; count++; }
+      }
+      if (count && loss / count < bestLoss) { bestLoss = loss / count; selected = c; }
     }
+    chosenC.push(selected);
+    const globalRate = (train.filter(tokenRecorded).length + 1) / (train.length + 2), odds = fitOddsModel(train, asOf, selected);
+    const foldY: number[] = [], foldBase: number[] = [], foldPeer: number[] = [];
+    for (const held of test) {
+      const y = tokenRecorded(held) ? 1 : 0, prediction = predictOdds(odds, held, asOf);
+      actual.push(y);
+      foldY.push(y); foldBase.push(globalRate); foldPeer.push(prediction);
+    }
+    foldBaseBrier.push(foldY.reduce((s, y, i) => s + (foldBase[i]! - y) ** 2, 0) / foldY.length);
+    foldPeerBrier.push(foldY.reduce((s, y, i) => s + (foldPeer[i]! - y) ** 2, 0) / foldY.length);
+    const ab = auc(foldY, foldBase), ap = auc(foldY, foldPeer);
+    if (ab !== null) foldBaseAuc.push(ab); if (ap !== null) foldPeerAuc.push(ap);
   }
-  const brier = (pred: number[]) => pred.length ? round4(pred.reduce((s, p, i) => s + (p - actual[i]!) ** 2, 0) / pred.length) : null;
-  const baseBrier = brier(basePred), peerBrier = brier(peerPred);
+  const mean = (xs: number[]) => xs.length ? round4(xs.reduce((s, x) => s + x, 0) / xs.length) : null;
+  const baseBrier = mean(foldBaseBrier), peerBrier = mean(foldPeerBrier);
+  const deploymentC = median(chosenC.slice().sort((a, b) => a - b));
   return {
-    sample_size: actual.length, folds, tokenized_count: actual.reduce((s, x) => s + x, 0),
-    brier_global: baseBrier, brier_peer: peerBrier, auc_global: auc(actual, basePred), auc_peer: auc(actual, peerPred),
-    peer_brier_improved: baseBrier !== null && peerBrier !== null ? peerBrier < baseBrier : null,
+    deployment: fitOddsModel(protocols, asOf, deploymentC),
+    report: {
+      sample_size: actual.length, folds: foldBaseBrier.length, tokenized_count: actual.reduce((s, x) => s + x, 0),
+      brier_global: baseBrier, brier_peer: peerBrier, auc_global: mean(foldBaseAuc), auc_peer: mean(foldPeerAuc),
+      peer_brier_improved: baseBrier !== null && peerBrier !== null ? peerBrier < baseBrier : null, selected_c: deploymentC,
+    },
   };
 }
 
@@ -414,15 +497,14 @@ function seeded(seedText: string): () => number {
   if (state === 0) state = 0x6d2b79f5;
   return () => { state ^= state << 13; state ^= state >>> 17; state ^= state << 5; return (state >>> 0) / 4_294_967_296; };
 }
-function rankBootstrap(protocols: SnapshotProtocol[], records: PeerRecord[], allProtocols: SnapshotProtocol[], model: ModelConstants, asOf: string): { ranges: Map<string, [number, number]>; seed: string } {
-  const seed = `token-radar|${asOf}|rank-bootstrap-v1`;
+function rankBootstrap(protocols: SnapshotProtocol[], records: PeerRecord[], tokenRates: Map<string, number>, model: ModelConstants, asOf: string): { ranges: Map<string, [number, number]>; seed: string } {
+  const seed = `token-radar|${asOf}|rank-bootstrap-v2`;
   const random = seeded(seed), ranks = new Map(protocols.map((p) => [p.slug, [] as number[]]));
   if (!records.length) return { ranges: new Map(protocols.map((p) => [p.slug, [1, protocols.length]])), seed: '00000000' };
   for (let sample = 0; sample < model.bootstrap_replicates; sample++) {
     const boot = Array.from({ length: records.length }, () => records[Math.floor(random() * records.length)]!);
-    const bootAll = Array.from({ length: allProtocols.length }, () => allProtocols[Math.floor(random() * allProtocols.length)]!);
     const peers = makePeerData(boot), ageFit = fitAge(boot);
-    const order = protocols.map((p) => ({ p, value: scoreValue(p, peers, ageFit, model, asOf, true).implied * peerTokenRate(p, bootAll, asOf, model).rate }))
+    const order = protocols.map((p) => ({ p, value: scoreValue(p, peers, ageFit, model, asOf, true).implied * (tokenRates.get(p.slug) ?? 0.5) }))
       .sort((a, b) => b.value - a.value || a.p.slug.localeCompare(b.p.slug));
     order.forEach((entry, i) => ranks.get(entry.p.slug)!.push(i + 1));
   }
@@ -442,9 +524,11 @@ function comparator(a: { value: number; p: SnapshotProtocol }, b: { value: numbe
 export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): { board: BoardRow[]; radar: RadarData } {
   const index = new Map(snapshot.protocols.map((p) => [p.slug, p]));
   const watchlist = new Set(snapshot.watchlist), records = peerRecords(snapshot), peers = makePeerData(records), ageFit = fitAge(records);
+  const oddsFit = fitOddsValidation(snapshot.protocols, snapshot.as_of), oddsModel = oddsFit.deployment;
+  const tokenRates = new Map(snapshot.protocols.map((p) => [p.slug, predictOdds(oddsModel, p, snapshot.as_of)]));
   const estimateOne = (p: SnapshotProtocol) => ({
     p,
-    model: estimate(p, peers, ageFit, model, snapshot.as_of, peerTokenRate(p, snapshot.protocols, snapshot.as_of, model).rate),
+    model: estimate(p, peers, ageFit, model, snapshot.as_of, tokenRates.get(p.slug) ?? 0.5),
   });
   const included = new Map<string, ReturnType<typeof estimateOne>>();
   for (const slug of snapshot.watchlist) { const p = index.get(slug); if (p) included.set(slug, estimateOne(p)); }
@@ -453,7 +537,7 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     .slice(0, model.early_rows);
   for (const item of early) included.set(item.p.slug, item);
   const ranked = [...included.values()].sort((a, b) => comparator({ value: a.model.implied_value_usd, p: a.p }, { value: b.model.implied_value_usd, p: b.p }));
-  const bootstrap = rankBootstrap(ranked.map((x) => x.p), records, snapshot.protocols, model, snapshot.as_of);
+  const bootstrap = rankBootstrap(ranked.map((x) => x.p), records, tokenRates, model, snapshot.as_of);
   const board: BoardRow[] = ranked.map(({ p, model: peer }, i) => {
     const days = ageDays(snapshot.as_of, p.listed_at), band = bootstrap.ranges.get(p.slug) ?? [i + 1, i + 1];
     peer.bootstrap_rank_low = band[0]; peer.bootstrap_rank_high = band[1];
@@ -476,7 +560,7 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     watchlist_size: snapshot.watchlist.length, board_size: board.length, early_size: early.length, live_size: live.length,
     peer_count: peers.global.values.length, global_multiple: round4(peers.global.median), category_peer_counts: categoryPeerCounts,
     size_fit: peers.sizeFit, age_fit: ageFit, age_validation: fitValidation(records, model, snapshot.as_of),
-    odds_validation: fitOddsValidation(snapshot.protocols, model, snapshot.as_of),
+    odds_validation: oddsFit.report,
     bootstrap: { replicates: model.bootstrap_replicates, seed: bootstrap.seed, interval_percent: model.bootstrap_interval * 100 },
     gas_estimates: GAS_ESTIMATES,
     rows: board.map((r) => {

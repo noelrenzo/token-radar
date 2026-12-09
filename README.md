@@ -12,16 +12,16 @@ For each candidate, the conditional market-cap estimate and board value are:
 
 ```text
 conditional cap = Huber size curve(TVL) * category residual * fitted age * modest 7-day momentum
-board value = conditional cap * smoothed category-and-age token-record rate
+board value = conditional cap * cross-validated snapshot token-record prevalence
 ```
 
 The size curve is a Huber fit of log market cap against log TVL on tokenized protocols, with category residual medians shrunk toward the pooled curve. The age coefficient is an ordinary least-squares fit of log(market-cap / TVL) against log(1 + days since listed) on tokenized peers and is centered at the peer median age. Seven-day TVL change has a capped 12% weight.
 
 On 64 leave-one-out token peers, median absolute percentage error is 78.20% without age and 76.70% with age. Spearman rank correlation is 0.5067 without age and 0.4732 with age. Age improves the median error but lowers rank correlation on this snapshot. The dashboard reports both results rather than claiming the age term uniformly helps.
 
-The peer token-record rate is a smoothed category-by-listed-age prevalence from the same snapshot. It is an observational ranking input, not a forecast that a protocol will issue a token or when. In five-fold held-out checks across all 758 protocols (416 with a token recorded), Brier error is 0.2476 for a constant global rate and 0.2172 for the category-age peer rate; AUC is 0.500 and 0.7078 respectively. These metrics describe whether similar protocols carry a token record in this snapshot, not future issuance odds.
+The token-record rate comes from a regularized logistic model using category, first listed chain, TVL tier, listing-age band and seven-day-growth band, plus continuous log TVL, log age and capped growth. Rare factor levels are pooled. The regularization strength is selected by three inner folds inside each of five outer slug-hash folds; the deployment model uses the median selected value (C=0.3). On the same held-out folds, the earlier category-age smoother scored Brier 0.2170 and mean within-fold AUC 0.7129. The multifeature model scores 0.1866 and 0.7901; a fold-specific global base rate scores 0.2479 and 0.5000. These predict whether a protocol carries a token record in this snapshot. They do not estimate future issuance odds.
 
-Each row shows its conditional cap estimate, peer token-record rate, odds-adjusted board value, days since `listed_at`, and an 80% seeded-bootstrap rank band. The bootstrap resamples frozen peers and the protocol record with a fixed seed derived from the snapshot date; it uses no clock or unseeded randomness. The band describes model sensitivity to this sample, not a probability interval for future rank.
+Each row shows its conditional cap estimate, token-record prevalence, prevalence-adjusted board value, days since `listed_at`, and an 80% seeded-bootstrap rank band. The bootstrap resamples frozen value peers and the protocol record with a fixed seed derived from the snapshot date; the record-prevalence model stays fixed in those resamples. It uses no clock or unseeded randomness. The band describes value-model sensitivity to this sample, not a probability interval for future rank.
 
 This is a cross-sectional proxy, not a token launch or price prediction. A recorded null means DefiLlama's entry carries no token identifier or symbol; it does not prove the protocol has no token. The snapshot has no revenue, fees, unlocks or token supply, so this model cannot value those fundamentals.
 
