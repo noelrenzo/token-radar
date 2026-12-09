@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0b1113">
+  <title>Signal / Token Radar</title>
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to radar</a>
+  <div class="shell">
+    <header class="masthead">
+      <a class="brand" href="#" aria-label="Signal Token Radar home"><span class="brand-mark" aria-hidden="true">S</span><span>SIGNAL<span class="brand-slash">/</span>RADAR</span></a>
+      <div class="mast-meta"><span class="live-dot"></span><span>STATIC SNAPSHOT</span><span class="divider">/</span><time id="asof"></time><span class="divider">/</span><span id="model-version"></span></div>
+    </header>
+    <main id="main" tabindex="-1" aria-busy="true">
+      <section class="hero">
+        <div class="hero-copy">
+          <div class="eyebrow"><span class="eyebrow-line"></span>PRE-TOKEN INTELLIGENCE <span class="eyebrow-muted">— ISSUE 01</span></div>
+          <h1>Find the signal<br>before the <em>ticker.</em></h1>
+          <p class="intro">A ranked watchlist of protocols that record no token. Implied values are peer-based estimates from this snapshot—not forecasts, promises or make.fun claims.</p>
+          <div class="hero-note"><span class="note-star">✳</span><span id="coverage-copy"></span></div>
+        </div>
+        <div class="hero-aside">
+          <div class="orbit" aria-hidden="true"><div class="orbit-ring ring-one"></div><div class="orbit-ring ring-two"></div><div class="orbit-ring ring-three"></div><i class="orbit-core"></i><i class="orbit-point point-one"></i><i class="orbit-point point-two"></i><i class="orbit-point point-three"></i><span class="orbit-label">PEER<br>MEDIAN</span></div>
+          <div class="aside-caption">MARKET CAP / TVL<br><b id="global-multiple"></b> GLOBAL MEDIAN</div>
+        </div>
+      </section>
+
+      <section class="metrics" aria-label="Snapshot summary">
+        <article class="metric"><span class="metric-label">RADAR UNIVERSE <span>01</span></span><strong id="count-board">—</strong><small>protocols ranked</small></article>
+        <article class="metric"><span class="metric-label">WATCHLIST FLOOR <span>02</span></span><strong id="count-watchlist">—</strong><small>all included</small></article>
+        <article class="metric"><span class="metric-label">EARLY SIGNALS <span>03</span></span><strong id="count-early">—</strong><small>below floor, ranked by model</small></article>
+        <article class="metric metric-last"><span class="metric-label">TOKEN PEERS <span>04</span></span><strong id="count-peers">—</strong><small>market caps with TVL recorded</small></article>
+      </section>
+
+      <section class="radar-section" aria-labelledby="board-title">
+        <div class="section-head"><div><div class="eyebrow"><span class="eyebrow-line"></span>THE RADAR</div><h2 id="board-title">Protocol board<span class="title-dot">.</span></h2></div><span class="section-index">01 <i>/</i> 03</span></div>
+        <div class="toolbar">
+          <div class="search-wrap"><span aria-hidden="true">⌕</span><label class="visually-hidden" for="search">Search protocols</label><input id="search" type="search" placeholder="Search protocol, chain or category"></div>
+          <label class="visually-hidden" for="category">Filter by category</label><select id="category"><option value="all">All categories</option></select>
+          <div class="segmented" role="group" aria-label="Protocol set"><button type="button" class="active" data-view="all" aria-pressed="true">All <span id="tab-all-count"></span></button><button type="button" data-view="watchlist" aria-pressed="false">Watchlist</button><button type="button" data-view="early" aria-pressed="false">Early</button><button type="button" data-view="live" aria-pressed="false">Live tokens</button></div>
+        </div>
+        <div class="board-meta"><span id="result-count"></span><span>SELECT A ROW TO OPEN ITS RESEARCH CARD <b>↗</b></span></div>
+        <div class="table-frame" id="table-frame"></div>
+      </section>
+
+      <section class="method-section" aria-labelledby="method-title">
+        <div class="method-lead"><div class="eyebrow"><span class="eyebrow-line"></span>HOW TO READ IT</div><h2 id="method-title">A market anchor.<br><em>Not a crystal ball.</em></h2><p>There is no token price in this dataset. The model borrows a valuation multiple from live-token peers and applies it to protocol TVL.</p></div>
+        <div class="method-steps"><article><span class="step-num">01</span><div><h3>Find comparable peers</h3><p>Use the median market-cap / TVL ratio from tokenized protocols in the same category.</p></div></article><article><span class="step-num">02</span><div><h3>Shrink sparse groups</h3><p>Small category samples blend toward the snapshot-wide median. The peer count sets confidence.</p></div></article><article><span class="step-num">03</span><div><h3>Keep momentum modest</h3><p>Seven-day TVL change moves the estimate by at most ±12%. Missing growth is neutral.</p></div></article><div class="formula-card"><span>ESTIMATE</span><code>TVL × blended peer multiple × momentum</code><span>RANGE = PEER 25TH–75TH PERCENTILE</span></div></div>
+      </section>
+
+      <section class="disclosure"><span class="disclosure-mark">i</span><div><b>Read the record, not into it.</b><p>“No token recorded” describes DefiLlama's snapshot; it does not prove that a protocol has no token. The watchlist is a $<span id="floor-m"></span>M floor, not a ceiling. Farming steps are research prompts, not evidence of rewards. Never deposit funds you cannot afford to lose.</p><small id="source-copy"></small></div></section>
+    </main>
+    <footer><span>SIGNAL <span class="brand-slash">/</span> RADAR</span><span>BUILT FROM A FROZEN PUBLIC SNAPSHOT <i>·</i> NO NETWORK REQUIRED</span><a href="#main">BACK TO TOP ↑</a></footer>
+  </div>
+  <dialog id="detail" aria-labelledby="detail-title"><div id="detail-content"></div><button class="dialog-close" type="button" aria-label="Close research card">×</button></dialog>
+  <script src="../data.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

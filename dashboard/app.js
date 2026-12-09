@@ -1,0 +1,171 @@
+(function () {
+  'use strict';
+  var D = window.RADAR;
+  if (!D) return;
+  var $ = function (s, root) { return (root || document).querySelector(s); };
+  var app = $('#main'), frame = $('#table-frame'), dialog = $('#detail'), detail = $('#detail-content');
+  var state = { query: '', category: 'all', view: 'all', sort: 'rank', direction: 1 };
+  var usd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 });
+  function money(n) {
+    if (n === null || n === undefined || !isFinite(n)) return '—';
+    if (Math.abs(n) >= 1e12) return '$' + (n / 1e12).toFixed(2) + 'T';
+    if (Math.abs(n) >= 1e9) return '$' + (n / 1e9).toFixed(2) + 'B';
+    if (Math.abs(n) >= 1e6) return '$' + (n / 1e6).toFixed(1) + 'M';
+    if (Math.abs(n) >= 1e3) return '$' + Math.round(n / 1e3) + 'K';
+    return usd.format(n);
+  }
+  function pct(n) { return n == null ? '—' : (n > 0 ? '+' : '') + n.toFixed(1) + '%'; }
+  function age(n) { return n == null ? 'Unknown' : n >= 365 ? (n / 365).toFixed(1) + 'y' : n + 'd'; }
+  function node(tag, cls, text) {
+    var e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text !== undefined && text !== null) e.textContent = String(text);
+    return e;
+  }
+  function set(id, text) { $(id).textContent = text; }
+  function setup() {
+    set('#asof', D.as_of);
+    set('#model-version', D.model_version);
+    set('#global-multiple', D.global_multiple.toFixed(2) + '×');
+    set('#count-board', D.board_size);
+    set('#count-watchlist', D.watchlist_size);
+    set('#count-early', D.early_size);
+    set('#count-peers', D.peer_count);
+    set('#tab-all-count', D.board_size);
+    set('#floor-m', Math.round(D.floor_usd / 1e6));
+    set('#coverage-copy', D.watchlist_size + ' watchlist protocols covered · ' + D.early_size + ' additional candidates below the $' + Math.round(D.floor_usd / 1e6) + 'M floor.');
+    set('#source-copy', D.source);
+    var categories = Array.from(new Set(D.rows.map(function (r) { return r.category || 'Uncategorized'; }))).sort();
+    categories.forEach(function (name) { var opt = node('option', '', name); opt.value = name; $('#category').appendChild(opt); });
+    $('#search').addEventListener('input', function (e) { state.query = e.target.value.trim().toLowerCase(); render(); });
+    $('#category').addEventListener('change', function (e) { state.category = e.target.value; render(); });
+    document.querySelectorAll('[data-view]').forEach(function (b) {
+      b.addEventListener('click', function () {
+        state.view = b.getAttribute('data-view');
+        document.querySelectorAll('[data-view]').forEach(function (x) { x.classList.toggle('active', x === b); x.setAttribute('aria-pressed', x === b ? 'true' : 'false'); });
+        render();
+      });
+    });
+    $('.dialog-close').addEventListener('click', function () { dialog.close(); });
+    dialog.addEventListener('click', function (e) { if (e.target === dialog) dialog.close(); });
+    var params = new URLSearchParams(window.location.search);
+    if (['all', 'watchlist', 'early', 'live'].indexOf(params.get('view')) >= 0) {
+      state.view = params.get('view');
+      document.querySelectorAll('[data-view]').forEach(function (b) {
+        var active = b.getAttribute('data-view') === state.view;
+        b.classList.toggle('active', active); b.setAttribute('aria-pressed', active ? 'true' : 'false');
+      });
+    }
+    if (params.has('category')) { state.category = params.get('category'); $('#category').value = state.category; }
+    render();
+    var selected = params.get('detail');
+    if (selected) {
+      var found = D.rows.find(function (r) { return r.slug === selected; });
+      if (found) openDetails(found, false);
+    }
+    app.setAttribute('aria-busy', 'false');
+  }
+  function filtered() {
+    var list = state.view === 'live' ? D.live : D.rows;
+    return list.filter(function (r) {
+      if (state.view === 'watchlist' && !r.is_watchlist) return false;
+      if (state.view === 'early' && r.is_watchlist) return false;
+      if (state.category !== 'all' && (r.category || 'Uncategorized') !== state.category) return false;
+      if (!state.query) return true;
+      return [r.name, r.slug, r.category, (r.chains || []).join(' ')].join(' ').toLowerCase().indexOf(state.query) >= 0;
+    });
+  }
+  function sorted(list) {
+    var live = state.view === 'live';
+    return list.slice().sort(function (a, b) {
+      var key = state.sort, av, bv;
+      if (key === 'name') { av = a.name.toLowerCase(); bv = b.name.toLowerCase(); }
+      else if (key === 'tvl') { av = a.tvl_usd; bv = b.tvl_usd; }
+      else if (key === 'growth') { av = a.change_7d == null ? -Infinity : a.change_7d; bv = b.change_7d == null ? -Infinity : b.change_7d; }
+      else if (key === 'value') { av = live ? (a.mcap_usd || 0) : a.implied_value_usd; bv = live ? (b.mcap_usd || 0) : b.implied_value_usd; }
+      else { av = live ? (a.mcap_usd || 0) : a.rank; bv = live ? (b.mcap_usd || 0) : b.rank; }
+      if (av < bv) return -state.direction;
+      if (av > bv) return state.direction;
+      return a.slug.localeCompare(b.slug);
+    });
+  }
+  function sortButton(label, key) {
+    var th = node('th'); var b = node('button', '', label);
+    b.type = 'button'; b.addEventListener('click', function () {
+      if (state.sort === key) state.direction *= -1;
+      else { state.sort = key; state.direction = key === 'name' ? 1 : -1; }
+      render();
+    }); th.appendChild(b); return th;
+  }
+  function buildTable(list) {
+    var live = state.view === 'live';
+    if (!list.length) {
+      var empty = node('div', 'empty-state'); empty.appendChild(node('b', '', 'No matching protocols'));
+      empty.appendChild(node('span', '', 'Try another search term or clear the category filter.')); return empty;
+    }
+    var table = node('table'), head = node('thead'), trh = node('tr');
+    trh.appendChild(node('th', '', 'RANK'));
+    trh.appendChild(sortButton('PROTOCOL', 'name'));
+    trh.appendChild(sortButton('TVL', 'tvl'));
+    trh.appendChild(sortButton('7D TVL', 'growth'));
+    trh.appendChild(sortButton(live ? 'MARKET CAP' : 'IMPLIED VALUE · USD', 'value'));
+    trh.appendChild(node('th', '', live ? 'RECORD' : 'PEER SIGNAL'));
+    trh.appendChild(node('th', '', live ? 'STATUS' : 'SET'));
+    head.appendChild(trh); table.appendChild(head);
+    var body = node('tbody');
+    var max = Math.max(1, list[0].implied_value_usd || list[0].mcap_usd || 1);
+    list.forEach(function (r) {
+      var tr = node('tr'); tr.tabIndex = 0; tr.setAttribute('role', 'button');
+      tr.setAttribute('aria-label', 'Open details for ' + r.name);
+      tr.addEventListener('click', function () { openDetails(r, live); });
+      tr.addEventListener('keydown', function (e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openDetails(r, live); } });
+      tr.appendChild(node('td', 'cell-rank', live ? '—' : String(r.rank).padStart(2, '0')));
+      var protocol = node('td', 'cell-protocol');
+      protocol.appendChild(node('div', 'protocol-name', r.name));
+      protocol.appendChild(node('div', 'protocol-sub', (r.category || 'Uncategorized') + ' · ' + ((r.chains || []).slice(0, 2).join(', ') || 'Chain not listed')));
+      tr.appendChild(protocol);
+      tr.appendChild(node('td', '', money(r.tvl_usd)));
+      var change = node('td', r.change_7d > 0 ? 'positive' : r.change_7d < 0 ? 'negative' : '', pct(r.change_7d)); tr.appendChild(change);
+      var value = node('td', 'value-cell');
+      var amount = live ? r.mcap_usd : r.implied_value_usd;
+      var bar = node('span', 'bar-track'); var fill = node('i'); fill.style.width = Math.max(4, Math.min(100, Math.round((amount || 0) / max * 100))) + '%'; bar.appendChild(fill); value.appendChild(bar);
+      value.appendChild(node('span', 'value-main', money(amount)));
+      if (!live) value.appendChild(node('div', 'value-range', money(r.implied_low_usd) + ' — ' + money(r.implied_high_usd)));
+      tr.appendChild(value);
+      tr.appendChild(node('td', live ? '' : 'confidence ' + r.confidence, live ? (r.mcap_usd == null ? 'No cap listed' : 'Market cap') : r.peer_count + ' ' + r.peer_basis + ' peers · ' + r.confidence));
+      var badge = node('td'); badge.appendChild(node('span', r.is_watchlist ? 'pill watch' : 'pill', live ? 'TOKEN LIVE' : r.is_watchlist ? 'WATCHLIST' : 'EARLY')); tr.appendChild(badge);
+      body.appendChild(tr);
+    });
+    table.appendChild(body); return table;
+  }
+  function render() {
+    var list = sorted(filtered());
+    frame.replaceChildren(buildTable(list));
+    $('#result-count').textContent = list.length + ' ' + (state.view === 'live' ? 'live token records' : 'protocols shown');
+  }
+  function openDetails(r, live) {
+    detail.replaceChildren();
+    detail.appendChild(node('div', 'dialog-kicker', live ? 'LIVE TOKEN · SNAPSHOT RECORD' : (r.is_watchlist ? 'WATCHLIST FLOOR' : 'EARLY RADAR') + ' · RANK ' + String(r.rank).padStart(2, '0')));
+    detail.appendChild(node('h2', 'detail-title', r.name));
+    detail.appendChild(node('div', 'detail-sub', (r.category || 'Uncategorized') + ' · ' + ((r.chains || []).join(', ') || 'Chain not listed') + ' · first listed ' + age(r.age_days)));
+    if (live) {
+      var liveBanner = node('div', 'live-banner', 'TOKEN IS RECORDED · Market data shown as supplied by the snapshot.'); detail.appendChild(liveBanner);
+      var stats = node('div', 'detail-stats');
+      [['Market cap', money(r.mcap_usd)], ['TVL', money(r.tvl_usd)], ['7d TVL change', pct(r.change_7d)]].forEach(function (x) { var d = node('div'); d.appendChild(node('small', '', x[0])); d.appendChild(node('b', '', x[1])); stats.appendChild(d); });
+      detail.appendChild(stats);
+      detail.appendChild(node('p', 'model-note', 'This protocol is shown for context and is not part of the pre-token value ranking.'));
+    } else {
+      var stats2 = node('div', 'detail-stats');
+      [['Implied value', money(r.implied_value_usd)], ['TVL', money(r.tvl_usd)], ['TVL change · 7d', pct(r.change_7d)], ['Peer multiple', r.peer_multiple.toFixed(2) + '×'], [r.peer_basis + ' peers used', r.peer_count], ['Confidence', r.confidence]].forEach(function (x) { var d = node('div'); d.appendChild(node('small', '', x[0])); d.appendChild(node('b', x[0] === 'Implied value' ? 'detail-value' : '', x[1])); stats2.appendChild(d); });
+      detail.appendChild(stats2);
+      var range = node('div', 'range-block'); range.appendChild(node('b', '', money(r.implied_low_usd) + ' — ' + money(r.implied_high_usd)));
+      range.appendChild(node('p', '', 'Peer 25th–75th percentile range. This is a rough market-cap proxy from current TVL, not a launch prediction or token price.')); detail.appendChild(range);
+      detail.appendChild(node('h3', 'detail-section-title', 'FARMING RESEARCH PLAN · 6 STEPS'));
+      var ol = node('ol', 'steps'); (r.farm_steps || []).forEach(function (text) { ol.appendChild(node('li', '', text)); }); detail.appendChild(ol);
+      detail.appendChild(node('h3', 'detail-section-title', 'WHY THIS ESTIMATE'));
+      detail.appendChild(node('p', 'model-note', 'The category median market-cap / TVL ratio is blended with the whole-snapshot median. Sparse peer groups receive more weight from the global baseline. Seven-day TVL change shifts the estimate by only ' + Math.round(D.model.growth_weight * 100) + '% of the observed move. Listed age is shown as context and does not increase value.'));
+    }
+    if (!dialog.open) dialog.showModal();
+  }
+  setup();
+})();
