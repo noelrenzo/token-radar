@@ -15,7 +15,7 @@ export const MODEL: ModelConstants = {
   growth_floor: -50, growth_cap: 100, growth_weight: 0.12, early_rows: 160, live_rows: 24,
   bootstrap_replicates: 250, bootstrap_interval: 0.8,
 };
-export const MODEL_VERSION = 'huber-peer-logistic-crossfit-bootstrap-5';
+export const MODEL_VERSION = 'huber-peer-logistic-crossfit-age-shrink-bootstrap-6';
 const DAY_MS = 86_400_000;
 const VERSIONED = /\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/;
 const PRODUCT_WORD = /\b(wrapped|staked|staking)\b/i;
@@ -34,6 +34,10 @@ export interface AgeValidation {
   spearman_with_age: number | null;
   age_improved_median_error: boolean | null;
   age_improved_rank_correlation: boolean | null;
+  nested_age: {
+    folds: number; selected_shrinkage: number; selection_counts: Record<string, number>;
+    median_abs_error_pct: number | null; spearman: number | null;
+  };
   fivefold: {
     sample_size: number; median_abs_error_pct_no_age: number | null; median_abs_error_pct_with_age: number | null;
     spearman_no_age: number | null; spearman_with_age: number | null;
@@ -43,7 +47,7 @@ export interface OddsValidation {
   sample_size: number; folds: number; tokenized_count: number; brier_global: number | null; brier_peer: number | null;
   auc_global: number | null; auc_peer: number | null; peer_brier_improved: boolean | null; selected_c: number;
 }
-export interface AgeFit { beta: number; center_log_age: number; center_age_days: number; sample_size: number; r_squared: number | null }
+export interface AgeFit { beta: number; raw_beta: number; shrinkage: number; center_log_age: number; center_age_days: number; sample_size: number; r_squared: number | null }
 export interface SizeFit {
   intercept: number; slope: number; center_log_tvl: number; peer_count: number; r_squared: number | null;
   residual_log_p25: number; residual_log_p75: number; category_adjustments: Record<string, number>;
@@ -163,9 +167,9 @@ function peerRecords(snapshot: Snapshot): PeerRecord[] {
 }
 
 /** OLS fit: log(market cap / TVL) ~ log(1 + days since listed), centered at the peer median age. */
-function fitAge(records: PeerRecord[]): AgeFit {
+function fitAge(records: PeerRecord[], shrinkage = 1): AgeFit {
   const rows = records.filter((r): r is PeerRecord & { days: number } => r.days !== null);
-  if (rows.length < 3) return { beta: 0, center_log_age: 0, center_age_days: 0, sample_size: rows.length, r_squared: null };
+  if (rows.length < 3) return { beta: 0, raw_beta: 0, shrinkage, center_log_age: 0, center_age_days: 0, sample_size: rows.length, r_squared: null };
   const xs = rows.map((r) => Math.log1p(r.days));
   const ys = rows.map((r) => Math.log(r.ratio));
   const mx = xs.reduce((a, b) => a + b, 0) / xs.length;
@@ -176,7 +180,7 @@ function fitAge(records: PeerRecord[]): AgeFit {
   const center = median(xs.slice().sort((a, b) => a - b));
   const sst = ys.reduce((s, y) => s + (y - my) ** 2, 0);
   const sse = ys.reduce((s, y, i) => s + (y - (my + beta * (xs[i]! - mx))) ** 2, 0);
-  return { beta, center_log_age: center, center_age_days: Math.max(0, Math.round(Math.expm1(center))), sample_size: rows.length, r_squared: sst > 0 ? 1 - sse / sst : null };
+  return { beta: beta * shrinkage, raw_beta: beta, shrinkage, center_log_age: center, center_age_days: Math.max(0, Math.round(Math.expm1(center))), sample_size: rows.length, r_squared: sst > 0 ? 1 - sse / sst : null };
 }
 function multipleFor(p: SnapshotProtocol, peers: PeerData, model: ModelConstants): { multiple: number; local: Cohort; weight: number; basis: 'category' | 'global' } {
   const local = peers.categories.get(categoryOf(p)) ?? cohort([]);
@@ -470,6 +474,8 @@ function fitValidation(records: PeerRecord[], model: ModelConstants, asOf: strin
     actual.push(truth); pred0.push(noAge); pred1.push(withAge);
   }
   const foldActual: number[] = [], foldPred0: number[] = [], foldPred1: number[] = [];
+  const nestedActual: number[] = [], nestedPred: number[] = [], selectedScales: number[] = [];
+  const scaleCandidates = [0, 0.25, 0.5, 0.75, 1];
   for (let fold = 0; fold < 5; fold++) {
     const train = records.filter((r) => tokenFold(r.p.slug, 5) !== fold), test = subjects.filter((r) => tokenFold(r.p.slug, 5) === fold);
     if (train.length < 3 || !test.length) continue;
@@ -479,9 +485,33 @@ function fitValidation(records: PeerRecord[], model: ModelConstants, asOf: strin
       foldPred0.push(scoreValue(held.p, peers, ageFit, model, asOf, false).implied);
       foldPred1.push(scoreValue(held.p, peers, ageFit, model, asOf, true).implied);
     }
+    let selectedScale = scaleCandidates[0]!, selectedError = Infinity;
+    for (const scale of scaleCandidates) {
+      const innerActual: number[] = [], innerPredicted: number[] = [];
+      for (let inner = 0; inner < 3; inner++) {
+        const fit = train.filter((r) => tokenFold(r.p.slug, 3) !== inner), valid = train.filter((r) => tokenFold(r.p.slug, 3) === inner && r.days !== null);
+        if (fit.length < 3 || !valid.length) continue;
+        const innerPeers = makePeerData(fit), innerAge = fitAge(fit, scale);
+        for (const held of valid) {
+          innerActual.push(held.p.mcap_usd!);
+          innerPredicted.push(scoreValue(held.p, innerPeers, innerAge, model, asOf, true).implied);
+        }
+      }
+      const errors = innerActual.map((truth, i) => Math.abs(innerPredicted[i]! / truth - 1) * 100).sort((a, b) => a - b);
+      const error = errors.length ? median(errors) : Infinity;
+      if (error < selectedError) { selectedError = error; selectedScale = scale; }
+    }
+    selectedScales.push(selectedScale);
+    const nestedAgeFit = fitAge(train, selectedScale);
+    for (const held of test) {
+      nestedActual.push(held.p.mcap_usd!);
+      nestedPred.push(scoreValue(held.p, peers, nestedAgeFit, model, asOf, true).implied);
+    }
   }
   const foldErrors0 = foldActual.map((truth, i) => Math.abs(foldPred0[i]! / truth - 1) * 100).sort((a, b) => a - b);
   const foldErrors1 = foldActual.map((truth, i) => Math.abs(foldPred1[i]! / truth - 1) * 100).sort((a, b) => a - b);
+  const nestedErrors = nestedActual.map((truth, i) => Math.abs(nestedPred[i]! / truth - 1) * 100).sort((a, b) => a - b);
+  const scaleCounts = Object.fromEntries(scaleCandidates.map((scale) => [scale.toFixed(2), selectedScales.filter((x) => x === scale).length]));
   return {
     sample_size: actual.length,
     median_abs_error_pct_no_age: errors0.length ? round4(median(errors0.slice().sort((a, b) => a - b))) : null,
@@ -489,6 +519,12 @@ function fitValidation(records: PeerRecord[], model: ModelConstants, asOf: strin
     spearman_no_age: spearman(actual, pred0), spearman_with_age: spearman(actual, pred1),
     age_improved_median_error: errors0.length ? median(errors1.slice().sort((a, b) => a - b)) < median(errors0.slice().sort((a, b) => a - b)) : null,
     age_improved_rank_correlation: spearman(actual, pred1) !== null && spearman(actual, pred0) !== null ? spearman(actual, pred1)! > spearman(actual, pred0)! : null,
+    nested_age: {
+      folds: selectedScales.length,
+      selected_shrinkage: selectedScales.length ? median(selectedScales.slice().sort((a, b) => a - b)) : 1,
+      selection_counts: scaleCounts, median_abs_error_pct: nestedErrors.length ? round4(median(nestedErrors)) : null,
+      spearman: spearman(nestedActual, nestedPred),
+    },
     fivefold: {
       sample_size: foldActual.length,
       median_abs_error_pct_no_age: foldErrors0.length ? round4(median(foldErrors0)) : null,
@@ -522,13 +558,13 @@ function seeded(seedText: string): () => number {
   if (state === 0) state = 0x6d2b79f5;
   return () => { state ^= state << 13; state ^= state >>> 17; state ^= state << 5; return (state >>> 0) / 4_294_967_296; };
 }
-function rankBootstrap(protocols: SnapshotProtocol[], records: PeerRecord[], tokenRates: Map<string, number>, model: ModelConstants, asOf: string): { ranges: Map<string, [number, number]>; seed: string } {
+function rankBootstrap(protocols: SnapshotProtocol[], records: PeerRecord[], tokenRates: Map<string, number>, model: ModelConstants, asOf: string, ageShrinkage: number): { ranges: Map<string, [number, number]>; seed: string } {
   const seed = `token-radar|${asOf}|rank-bootstrap-v2`;
   const random = seeded(seed), ranks = new Map(protocols.map((p) => [p.slug, [] as number[]]));
   if (!records.length) return { ranges: new Map(protocols.map((p) => [p.slug, [1, protocols.length]])), seed: '00000000' };
   for (let sample = 0; sample < model.bootstrap_replicates; sample++) {
     const boot = Array.from({ length: records.length }, () => records[Math.floor(random() * records.length)]!);
-    const peers = makePeerData(boot), ageFit = fitAge(boot);
+    const peers = makePeerData(boot), ageFit = fitAge(boot, ageShrinkage);
     const order = protocols.map((p) => ({ p, value: scoreValue(p, peers, ageFit, model, asOf, true).implied * tokenRates.get(p.slug)! }))
       .sort((a, b) => b.value - a.value || a.p.slug.localeCompare(b.p.slug));
     order.forEach((entry, i) => ranks.get(entry.p.slug)!.push(i + 1));
@@ -548,7 +584,8 @@ function comparator(a: { value: number; p: SnapshotProtocol }, b: { value: numbe
 }
 export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): { board: BoardRow[]; radar: RadarData } {
   const index = new Map(snapshot.protocols.map((p) => [p.slug, p]));
-  const watchlist = new Set(snapshot.watchlist), records = peerRecords(snapshot), peers = makePeerData(records), ageFit = fitAge(records);
+  const watchlist = new Set(snapshot.watchlist), records = peerRecords(snapshot), peers = makePeerData(records);
+  const ageValidation = fitValidation(records, model, snapshot.as_of), ageFit = fitAge(records, ageValidation.nested_age.selected_shrinkage);
   const oddsFit = fitOddsValidation(snapshot.protocols, snapshot.as_of), tokenRates = oddsFit.crossfitRates;
   if (tokenRates.size !== snapshot.protocols.length) throw new Error(`token-record cross-fit produced ${tokenRates.size} rates for ${snapshot.protocols.length} protocols`);
   const estimateOne = (p: SnapshotProtocol) => ({
@@ -562,7 +599,7 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     .slice(0, model.early_rows);
   for (const item of early) included.set(item.p.slug, item);
   const ranked = [...included.values()].sort((a, b) => comparator({ value: a.model.implied_value_usd, p: a.p }, { value: b.model.implied_value_usd, p: b.p }));
-  const bootstrap = rankBootstrap(ranked.map((x) => x.p), records, tokenRates, model, snapshot.as_of);
+  const bootstrap = rankBootstrap(ranked.map((x) => x.p), records, tokenRates, model, snapshot.as_of, ageFit.shrinkage);
   const board: BoardRow[] = ranked.map(({ p, model: peer }, i) => {
     const days = ageDays(snapshot.as_of, p.listed_at), band = bootstrap.ranges.get(p.slug) ?? [i + 1, i + 1];
     peer.bootstrap_rank_low = band[0]; peer.bootstrap_rank_high = band[1];
@@ -584,7 +621,7 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     accounting: { snapshot_protocols: snapshot.protocols.length, token_recorded: tokenRecordedCount, ranked_no_token: board.length, no_token_set_aside: noTokenSetAside },
     watchlist_size: snapshot.watchlist.length, board_size: board.length, early_size: early.length, live_size: live.length,
     peer_count: peers.global.values.length, global_multiple: round4(peers.global.median), category_peer_counts: categoryPeerCounts,
-    size_fit: peers.sizeFit, age_fit: ageFit, age_validation: fitValidation(records, model, snapshot.as_of),
+    size_fit: peers.sizeFit, age_fit: ageFit, age_validation: ageValidation,
     odds_validation: oddsFit.report,
     bootstrap: { replicates: model.bootstrap_replicates, seed: bootstrap.seed, interval_percent: model.bootstrap_interval * 100 },
     gas_estimates: GAS_ESTIMATES,

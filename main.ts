@@ -153,7 +153,11 @@ function selfCheck(output: string, snapshotSlugs: Set<string>, watchlist: string
   for (const path of dashboardFiles) {
     const name = path.slice(dashboardDir.length + 1);
     if (name.split(/[\\/]/).some((part) => !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(part))) errors.push(`dashboard has an invalid file path: ${name}`);
-    if (/https?:\/\//i.test(readFileSync(path, 'utf8'))) errors.push(`dashboard contains an http(s) address: ${name}`);
+    const source = readFileSync(path, 'utf8');
+    if (/https?:\/\//i.test(source)) errors.push(`dashboard contains an http(s) address: ${name}`);
+    if (name.endsWith('.js')) {
+      try { new Function(source); } catch (e) { errors.push(`dashboard JavaScript does not parse: ${name} (${String(e)})`); }
+    }
   }
 
   const screenshotsDir = join(output, 'screenshots'), screenshots = filesBelow(screenshotsDir);
